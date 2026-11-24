@@ -1,0 +1,298 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated student account profile storing display name, verified email, and default study preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Student display name from authentication provider.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "description": "Preferred study language code, name, or 'auto' for automatic detection.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "preferredMode": {
+          "type": "string",
+          "enum": ["new", "revision", "step-by-step", "adaptive"],
+          "description": "Preferred learning mode ID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "preferredLanguage",
+        "preferredMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "A persistent conversational study session owned by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who owns this chat session.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the conversation (auto-derived or user-renamed).",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "language": {
+          "type": "string",
+          "description": "Language code, name, or 'auto' active for this chat.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "learningMode": {
+          "type": "string",
+          "enum": ["new", "revision", "step-by-step", "adaptive"],
+          "description": "Learning mode active for this chat."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Number of persisted messages in this chat session (0..500)."
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Short preview snippet of the latest message.",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chat session was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chat session was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "language",
+        "learningMode",
+        "messageCount",
+        "lastMessagePreview",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessageRecord": {
+      "title": "ChatMessageRecord",
+      "description": "An individual persisted message belonging to a user's ChatSession.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who owns the parent chat session.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chatId": {
+          "type": "string",
+          "description": "ID of the parent ChatSession document.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Message author role."
+        },
+        "text": {
+          "type": "string",
+          "description": "Message text content.",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "hasImage": {
+          "type": "boolean",
+          "description": "Indicates whether an image attachment was sent with this turn (binary image data is never stored in Firestore)."
+        },
+        "imageName": {
+          "type": "string",
+          "description": "Original filename of the attached image if hasImage is true.",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was created."
+        }
+      },
+      "required": [
+        "ownerId",
+        "chatId",
+        "role",
+        "text",
+        "hasImage",
+        "imageName",
+        "createdAt"
+      ]
+    },
+    "ConceptMasteryRecord": {
+      "title": "ConceptMasteryRecord",
+      "description": "Tracks an authenticated student's adaptive practice mastery score, difficulty tier, and streak for a specific concept.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the student who owns this mastery record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conceptKey": {
+          "type": "string",
+          "description": "Normalized deterministic identifier for the topic-concept pair.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conceptName": {
+          "type": "string",
+          "description": "Human-readable concept name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "subjectTopic": {
+          "type": "string",
+          "description": "Parent subject or study topic name.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "masteryScore": {
+          "type": "integer",
+          "description": "Mastery score from 0 to 100."
+        },
+        "difficultyLevel": {
+          "type": "integer",
+          "description": "Current adaptive difficulty level (1..4)."
+        },
+        "attempts": {
+          "type": "integer",
+          "description": "Total practice attempts on this concept (0..10000)."
+        },
+        "correctCount": {
+          "type": "integer",
+          "description": "Total correct answers on this concept (0..10000)."
+        },
+        "streak": {
+          "type": "integer",
+          "description": "Current consecutive correct answers on this concept (0..1000)."
+        },
+        "recentOutcomes": {
+          "type": "array",
+          "description": "Up to 10 most recent boolean answer outcomes."
+        },
+        "lastAdjustment": {
+          "type": "string",
+          "enum": ["up", "down", "steady"],
+          "description": "Direction of the most recent difficulty adjustment."
+        },
+        "lastAdjustmentReason": {
+          "type": "string",
+          "description": "Brief explanation of the latest difficulty adjustment.",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this concept record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this concept record was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "conceptKey",
+        "conceptName",
+        "subjectTopic",
+        "masteryScore",
+        "difficultyLevel",
+        "attempts",
+        "correctCount",
+        "streak",
+        "recentOutcomes",
+        "lastAdjustment",
+        "lastAdjustmentReason",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile document accessible exclusively to the authenticated owner."
+    },
+    "/users/{userId}/chats/{chatId}": {
+      "schema": {
+        "$ref": "#/entities/ChatSession"
+      },
+      "description": "Saved conversation sessions owned by the authenticated user."
+    },
+    "/users/{userId}/chats/{chatId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/ChatMessageRecord"
+      },
+      "description": "Ordered message turns belonging to a user's saved chat session."
+    },
+    "/users/{userId}/conceptMastery/{conceptId}": {
+      "schema": {
+        "$ref": "#/entities/ConceptMasteryRecord"
+      },
+      "description": "Adaptive practice mastery metrics across concepts owned by the authenticated user."
+    }
+  }
+}

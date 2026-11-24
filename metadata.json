@@ -1,0 +1,6 @@
+{
+  "name": "StudyMate AI",
+  "description": "Learn Any Subject, in Your Own Language. Understand difficult subjects with simple explanations, structured revision notes, and interactive quizzes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
