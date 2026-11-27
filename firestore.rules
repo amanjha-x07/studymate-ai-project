@@ -130,6 +130,8 @@ service cloud.firestore {
           'text',
           'hasImage',
           'imageName',
+          'featureKind',
+          'composerMode',
           'createdAt'
         ])
         && data.ownerId is string
@@ -146,7 +148,80 @@ service cloud.firestore {
         && data.hasImage is bool
         && data.imageName is string
         && data.imageName.size() <= 160
+        && (!('featureKind' in data) || data.featureKind in ['explain', 'solve', 'notes', 'quiz', 'practice', 'chat'])
+        && (!('composerMode' in data) || data.composerMode in ['auto', 'explain', 'solve', 'notes', 'quiz', 'practice', 'chat'])
         && data.createdAt is timestamp;
+    }
+
+    function isValidConceptMastery(data, userId, conceptId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'conceptKey',
+          'conceptName',
+          'subjectTopic',
+          'masteryScore',
+          'difficultyLevel',
+          'attempts',
+          'correctCount',
+          'streak',
+          'recentOutcomes',
+          'lastAdjustment',
+          'lastAdjustmentReason',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'conceptKey',
+          'conceptName',
+          'subjectTopic',
+          'masteryScore',
+          'difficultyLevel',
+          'attempts',
+          'correctCount',
+          'streak',
+          'recentOutcomes',
+          'lastAdjustment',
+          'lastAdjustmentReason',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.conceptKey is string
+        && data.conceptKey == conceptId
+        && isValidId(data.conceptKey)
+        && data.conceptName is string
+        && data.conceptName.size() >= 1
+        && data.conceptName.size() <= 120
+        && data.subjectTopic is string
+        && data.subjectTopic.size() >= 1
+        && data.subjectTopic.size() <= 160
+        && data.masteryScore is int
+        && data.masteryScore >= 0
+        && data.masteryScore <= 100
+        && data.difficultyLevel is int
+        && data.difficultyLevel >= 1
+        && data.difficultyLevel <= 4
+        && data.attempts is int
+        && data.attempts >= 0
+        && data.attempts <= 10000
+        && data.correctCount is int
+        && data.correctCount >= 0
+        && data.correctCount <= data.attempts
+        && data.streak is int
+        && data.streak >= 0
+        && data.streak <= 1000
+        && data.recentOutcomes is list
+        && data.recentOutcomes.size() <= 10
+        && (data.recentOutcomes.size() == 0 || data.recentOutcomes[0] is bool)
+        && data.lastAdjustment in ['up', 'down', 'steady']
+        && data.lastAdjustmentReason is string
+        && data.lastAdjustmentReason.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // 1. Private User Profile (strict PII isolation, no list)
@@ -199,7 +274,7 @@ service cloud.firestore {
             // Action: Rename chat
             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
             ||
-            // Action: Append turn / update chat metadata
+            // Action: Append turn / replace edited turn / update chat metadata
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'title',
@@ -209,7 +284,8 @@ service cloud.firestore {
                 'lastMessagePreview',
                 'updatedAt'
               ])
-              && incoming().messageCount >= existing().messageCount
+              && incoming().messageCount >= 0
+              && incoming().messageCount <= 500
             )
           );
         allow delete: if isValidId(userId)
@@ -243,6 +319,48 @@ service cloud.firestore {
             && existing().ownerId == request.auth.uid
             && get(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.ownerId == request.auth.uid;
         }
+      }
+
+      // 4. Adaptive Practice Concept Mastery Records owned by the user
+      match /conceptMastery/{conceptId} {
+        allow get: if isValidId(userId)
+          && isValidId(conceptId)
+          && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(conceptId)
+          && isOwner(userId)
+          && isValidConceptMastery(incoming(), userId, conceptId)
+          && existsAfter(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(conceptId)
+          && isOwner(userId)
+          && isValidConceptMastery(incoming(), userId, conceptId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().conceptKey == existing().conceptKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'conceptName',
+            'subjectTopic',
+            'masteryScore',
+            'difficultyLevel',
+            'attempts',
+            'correctCount',
+            'streak',
+            'recentOutcomes',
+            'lastAdjustment',
+            'lastAdjustmentReason',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId)
+          && isValidId(conceptId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
       }
     }
   }

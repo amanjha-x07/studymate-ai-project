@@ -1,6 +1,18 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Content, Part } from '@google/genai';
 import { verifyMathSolution, type VerificationSpec } from './mathVerifier.ts';
+import {
+  validateAdaptiveQuestionCandidate,
+  type AdaptiveSchedulingSpec,
+  type SessionQuestionHistoryEntry,
+} from './adaptiveValidator.ts';
+import { getCanonicalConceptsForTopic } from '../src/lib/adaptiveEngine.ts';
+import {
+  repairNumericalQuizQuestion,
+  validateQuizQuestion,
+  type QuizCandidateQuestion,
+} from './quizValidator.ts';
+import { hasRunawayJsonString, parseQuizPayloadSafely } from './quizParser.ts';
 import type {
   AdaptiveNextResponse,
   ChatApiMessage,
@@ -59,14 +71,89 @@ function getClient(): GoogleGenAI {
   });
 }
 
-async function withRetry<T>(operation: () => Promise<T>, maxRetries = 3): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+interface RateLimitDetails {
+  isRateLimit: boolean;
+  isDailyOrDisabledQuota: boolean;
+  retryDelayMs: number | null;
+}
+
+function parseRateLimitDetails(err: unknown): RateLimitDetails {
+  const raw = err instanceof Error ? err.message : String(err);
+  const isRateLimit =
+    raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429');
+
+  if (!isRateLimit) {
+    return {
+      isRateLimit: false,
+      isDailyOrDisabledQuota: false,
+      retryDelayMs: null,
+    };
+  }
+
+  const lower = raw.toLowerCase();
+  const isZeroLimit = /limit:\s*0\b/i.test(raw);
+  const isDailyLimit =
+    lower.includes('perday') ||
+    lower.includes('per_day') ||
+    lower.includes('requests per day') ||
+    lower.includes('daily');
+
+  let retryDelayMs: number | null = null;
+
+  const jsonDelayMatch = raw.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonDelayMatch) {
+    retryDelayMs = Math.ceil(Number(jsonDelayMatch[1]) * 1000);
+  } else {
+    const proseDelayMatch = raw.match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i);
+    if (proseDelayMatch) {
+      retryDelayMs = Math.ceil(Number(proseDelayMatch[1]) * 1000);
+    }
+  }
+
+  return {
+    isRateLimit: true,
+    isDailyOrDisabledQuota: isZeroLimit || isDailyLimit,
+    retryDelayMs,
+  };
+}
+
+async function withRetry<T>(
+  operation: () => Promise<T>,
+  options: { maxTransientRetries?: number; maxRateLimitRetries?: number } = {}
+): Promise<T> {
+  const maxTransientRetries = options.maxTransientRetries ?? 2;
+  const maxRateLimitRetries = options.maxRateLimitRetries ?? 1;
+  let transientAttempts = 0;
+  let rateLimitAttempts = 0;
+
+  while (true) {
     try {
       return await operation();
     } catch (err: unknown) {
-      lastError = err;
       const message = err instanceof Error ? err.message : String(err);
+      const rateInfo = parseRateLimitDetails(err);
+
+      if (rateInfo.isRateLimit) {
+        const canRetryRateLimit =
+          !rateInfo.isDailyOrDisabledQuota &&
+          rateLimitAttempts < maxRateLimitRetries &&
+          rateInfo.retryDelayMs !== null &&
+          rateInfo.retryDelayMs > 0 &&
+          rateInfo.retryDelayMs <= 2_500;
+
+        if (!canRetryRateLimit) {
+          throw err;
+        }
+
+        const waitMs = rateInfo.retryDelayMs!;
+        rateLimitAttempts += 1;
+        const jitter = Math.floor(Math.random() * 250);
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(waitMs + 250 + jitter, 3_000))
+        );
+        continue;
+      }
+
       const isTransient =
         message.includes('503') ||
         message.includes('500') ||
@@ -74,15 +161,64 @@ async function withRetry<T>(operation: () => Promise<T>, maxRetries = 3): Promis
         message.includes('ETIMEDOUT') ||
         message.includes('ECONNRESET');
 
-      if (!isTransient || attempt === maxRetries) {
+      if (!isTransient || transientAttempts >= maxTransientRetries) {
         throw err;
       }
 
-      const delayMs = 600 * Math.pow(2, attempt);
+      const delayMs = 600 * Math.pow(2, transientAttempts);
+      transientAttempts += 1;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
-  throw lastError;
+}
+
+// In-flight deduplication and short-TTL response cache to avoid wasting RPM quota
+const inFlightOperations = new Map<string, Promise<unknown>>();
+const STUDY_CACHE_TTL_MS = 5 * 60 * 1000;
+const STUDY_CACHE_MAX_ENTRIES = 50;
+const studyResultCache = new Map<string, { expiresAt: number; value: unknown }>();
+
+async function runDeduplicated<T>(
+  key: string,
+  operation: () => Promise<T>,
+  useCache = false
+): Promise<T> {
+  if (useCache) {
+    const cached = studyResultCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value as T;
+    }
+    if (cached) {
+      studyResultCache.delete(key);
+    }
+  }
+
+  const existing = inFlightOperations.get(key);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+
+  const promise = (async () => {
+    try {
+      const result = await operation();
+      if (useCache) {
+        if (studyResultCache.size >= STUDY_CACHE_MAX_ENTRIES) {
+          const oldestKey = studyResultCache.keys().next().value;
+          if (oldestKey) studyResultCache.delete(oldestKey);
+        }
+        studyResultCache.set(key, {
+          expiresAt: Date.now() + STUDY_CACHE_TTL_MS,
+          value: result,
+        });
+      }
+      return result;
+    } finally {
+      inFlightOperations.delete(key);
+    }
+  })();
+
+  inFlightOperations.set(key, promise);
+  return promise;
 }
 
 export function formatGeminiError(err: unknown): { status: number; message: string } {
@@ -122,9 +258,18 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
   }
 
   if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
+    const rateInfo = parseRateLimitDetails(err);
+    if (!rateInfo.isDailyOrDisabledQuota && rateInfo.retryDelayMs) {
+      const waitSec = Math.max(1, Math.ceil(rateInfo.retryDelayMs / 1000));
+      return {
+        status: 429,
+        message: `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`,
+      };
+    }
     return {
       status: 429,
-      message: `Rate limit reached for the AI service (${parsedDetail}). Please wait a moment and try again, or select a billing-enabled API key in Settings > Secrets.`,
+      message:
+        'AI request quota has been reached for now. Please wait a moment and try again, or select a billing-enabled Gemini API key in Settings > Secrets.',
     };
   }
 
@@ -144,6 +289,23 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
       status: 503,
       message:
         'The AI service is temporarily busy. Please try again in a few seconds.',
+    };
+  }
+
+  if (
+    err instanceof SyntaxError ||
+    /unterminated string|unexpected token|unexpected end of json|json\.parse/i.test(rawMessage)
+  ) {
+    return {
+      status: 502,
+      message: 'The AI returned an incomplete response. Please try again.',
+    };
+  }
+
+  if (/timed out|timeout/i.test(rawMessage)) {
+    return {
+      status: 504,
+      message: 'The AI request took too long. Please try again.',
     };
   }
 
@@ -208,6 +370,42 @@ function parseJsonSafely<T>(rawText: string): T {
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
+const modelCooldownState: Record<
+  string,
+  { until: number; isRateLimit: boolean; isDailyQuota: boolean }
+> = {};
+
+function recordModelCooldown(model: string, err: unknown) {
+  const rateInfo = parseRateLimitDetails(err);
+  if (rateInfo.isRateLimit) {
+    const cooldownMs = rateInfo.isDailyOrDisabledQuota
+      ? 5 * 60 * 1000
+      : Math.min(Math.max(rateInfo.retryDelayMs ?? 15_000, 5_000), 60_000);
+    modelCooldownState[model] = {
+      until: Date.now() + cooldownMs,
+      isRateLimit: true,
+      isDailyQuota: rateInfo.isDailyOrDisabledQuota,
+    };
+    return;
+  }
+
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('503') ||
+    msg.includes('500') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('ECONNRESET') ||
+    msg.toLowerCase().includes('high demand')
+  ) {
+    modelCooldownState[model] = {
+      until: Date.now() + 15_000,
+      isRateLimit: false,
+      isDailyQuota: false,
+    };
+  }
+}
+
 async function generateContentWithFallback(
   ai: GoogleGenAI,
   contents: string | Content | Content[],
@@ -225,55 +423,332 @@ async function generateContentWithFallback(
       msg.includes('429') ||
       msg.includes('UNAVAILABLE') ||
       msg.includes('503') ||
+      msg.includes('500') ||
+      msg.includes('ETIMEDOUT') ||
+      msg.includes('ECONNRESET') ||
       msg.toLowerCase().includes('high demand')
     );
   };
 
+  const now = Date.now();
+  const primaryCooldown = modelCooldownState[PRIMARY_MODEL];
+  const fallbackCooldown = modelCooldownState[FALLBACK_MODEL];
+  const primaryInCooldown = (primaryCooldown?.until ?? 0) > now;
+  const fallbackInCooldown = (fallbackCooldown?.until ?? 0) > now;
+
+  // If both models are in cooldown, fail fast without sending doomed API requests
+  if (primaryInCooldown && fallbackInCooldown) {
+    const targetExpiryMs =
+      primaryCooldown.isDailyQuota !== fallbackCooldown.isDailyQuota
+        ? primaryCooldown.isDailyQuota
+          ? fallbackCooldown.until
+          : primaryCooldown.until
+        : Math.max(primaryCooldown.until, fallbackCooldown.until);
+    const waitSec = Math.max(1, Math.ceil((targetExpiryMs - now) / 1000));
+    const isRateLimit = primaryCooldown.isRateLimit && fallbackCooldown.isRateLimit;
+
+    const cooldownErr = new Error(
+      isRateLimit
+        ? `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`
+        : 'The AI service is temporarily busy. Please try again in a few seconds.'
+    );
+    (cooldownErr as Error & { statusCode?: number }).statusCode = isRateLimit ? 429 : 503;
+    throw cooldownErr;
+  }
+
+  // If primary is cooled down and fallback is available, route directly to fallback first
+  if (primaryInCooldown && !fallbackInCooldown) {
+    return await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: FALLBACK_MODEL,
+          contents,
+          config,
+        }),
+      { maxTransientRetries: 1, maxRateLimitRetries: 1 }
+    ).catch((err) => {
+      recordModelCooldown(FALLBACK_MODEL, err);
+      throw err;
+    });
+  }
+
   try {
-    return await withRetry(() =>
-      ai.models.generateContent({
+    // Fail over immediately on primary transient/rate-limit errors without retrying primary
+    return await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: PRIMARY_MODEL,
+          contents,
+          config: {
+            ...config,
+            thinkingConfig: { thinkingLevel },
+          },
+        }),
+      { maxTransientRetries: 0, maxRateLimitRetries: 0 }
+    );
+  } catch (err: unknown) {
+    if (!isRetryableModelFallback(err)) {
+      throw err;
+    }
+    recordModelCooldown(PRIMARY_MODEL, err);
+
+    if (fallbackInCooldown) {
+      throw err;
+    }
+
+    try {
+      return await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: FALLBACK_MODEL,
+            contents,
+            config,
+          }),
+        { maxTransientRetries: 1, maxRateLimitRetries: 1 }
+      );
+    } catch (fallbackErr: unknown) {
+      recordModelCooldown(FALLBACK_MODEL, fallbackErr);
+      throw fallbackErr;
+    }
+  }
+}
+
+interface StreamedContentResult {
+  text: string;
+  truncated: boolean;
+  finishReason?: string;
+}
+
+async function collectBoundedStreamResponse(
+  streamPromise: Promise<AsyncIterable<{ text?: string; candidates?: Array<{ finishReason?: unknown }> }>>,
+  options: { timeoutMs: number; maxChars: number; maxSingleStringLength: number }
+): Promise<StreamedContentResult> {
+  const deadline = Date.now() + options.timeoutMs;
+  void streamPromise.catch(() => {});
+
+  let initTimer: ReturnType<typeof setTimeout> | undefined;
+  const stream = await Promise.race([
+    streamPromise,
+    new Promise<never>((_resolve, reject) => {
+      initTimer = setTimeout(() => reject(new Error('Quiz generation timed out.')), options.timeoutMs);
+    }),
+  ]).finally(() => {
+    if (initTimer !== undefined) clearTimeout(initTimer);
+  });
+
+  let buffer = '';
+  let finishReason: string | undefined;
+  let truncated = false;
+
+  const iterator = stream[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        truncated = true;
+        break;
+      }
+
+      let chunkTimer: ReturnType<typeof setTimeout> | undefined;
+      const nextResult = await Promise.race([
+        iterator.next(),
+        new Promise<never>((_resolve, reject) => {
+          chunkTimer = setTimeout(
+            () => reject(new Error('Quiz stream chunk timed out.')),
+            remainingMs
+          );
+        }),
+      ]).finally(() => {
+        if (chunkTimer !== undefined) clearTimeout(chunkTimer);
+      });
+
+      if (nextResult.done) break;
+      const chunk = nextResult.value;
+      if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+        buffer += chunk.text;
+      }
+
+      const reason = chunk.candidates?.[0]?.finishReason;
+      if (reason) {
+        finishReason = String(reason);
+        if (finishReason === 'MAX_TOKENS' || finishReason === 'RECITATION') {
+          truncated = true;
+        }
+      }
+
+      if (
+        buffer.length > options.maxChars ||
+        hasRunawayJsonString(buffer, options.maxSingleStringLength)
+      ) {
+        truncated = true;
+        break;
+      }
+    }
+  } finally {
+    if (typeof iterator.return === 'function') {
+      void iterator.return().catch(() => {});
+    }
+  }
+
+  return {
+    text: buffer.trim(),
+    truncated,
+    finishReason,
+  };
+}
+
+async function generateQuizStreamWithFallback(
+  ai: GoogleGenAI,
+  contents: string | Content | Content[],
+  config: {
+    systemInstruction: string;
+    responseMimeType?: string;
+    responseSchema?: Record<string, unknown>;
+  },
+  thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
+  streamLimits = { timeoutMs: 30_000, maxChars: 28_000, maxSingleStringLength: 6_000 }
+): Promise<StreamedContentResult> {
+  const isRetryableModelFallback = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err);
+    return (
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('429') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.includes('503') ||
+      msg.includes('500') ||
+      msg.includes('ETIMEDOUT') ||
+      msg.includes('ECONNRESET') ||
+      msg.toLowerCase().includes('high demand')
+    );
+  };
+
+  const now = Date.now();
+  const primaryCooldown = modelCooldownState[PRIMARY_MODEL];
+  const fallbackCooldown = modelCooldownState[FALLBACK_MODEL];
+  const primaryInCooldown = (primaryCooldown?.until ?? 0) > now;
+  const fallbackInCooldown = (fallbackCooldown?.until ?? 0) > now;
+
+  if (primaryInCooldown && fallbackInCooldown) {
+    const targetExpiryMs =
+      primaryCooldown.isDailyQuota !== fallbackCooldown.isDailyQuota
+        ? primaryCooldown.isDailyQuota
+          ? fallbackCooldown.until
+          : primaryCooldown.until
+        : Math.max(primaryCooldown.until, fallbackCooldown.until);
+    const waitSec = Math.max(1, Math.ceil((targetExpiryMs - now) / 1000));
+    const isRateLimit = primaryCooldown.isRateLimit && fallbackCooldown.isRateLimit;
+
+    const cooldownErr = new Error(
+      isRateLimit
+        ? `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`
+        : 'The AI service is temporarily busy. Please try again in a few seconds.'
+    );
+    (cooldownErr as Error & { statusCode?: number }).statusCode = isRateLimit ? 429 : 503;
+    throw cooldownErr;
+  }
+
+  if (primaryInCooldown && !fallbackInCooldown) {
+    try {
+      return await collectBoundedStreamResponse(
+        ai.models.generateContentStream({
+          model: FALLBACK_MODEL,
+          contents,
+          config,
+        }),
+        streamLimits
+      );
+    } catch (err) {
+      recordModelCooldown(FALLBACK_MODEL, err);
+      throw err;
+    }
+  }
+
+  try {
+    return await collectBoundedStreamResponse(
+      ai.models.generateContentStream({
         model: PRIMARY_MODEL,
         contents,
         config: {
           ...config,
           thinkingConfig: { thinkingLevel },
         },
-      })
+      }),
+      streamLimits
     );
   } catch (err: unknown) {
     if (!isRetryableModelFallback(err)) {
       throw err;
     }
+    recordModelCooldown(PRIMARY_MODEL, err);
 
-    return await withRetry(() =>
-      ai.models.generateContent({
-        model: FALLBACK_MODEL,
-        contents,
-        config,
-      })
-    );
+    if (fallbackInCooldown) {
+      throw err;
+    }
+
+    try {
+      return await collectBoundedStreamResponse(
+        ai.models.generateContentStream({
+          model: FALLBACK_MODEL,
+          contents,
+          config,
+        }),
+        streamLimits
+      );
+    } catch (fallbackErr: unknown) {
+      recordModelCooldown(FALLBACK_MODEL, fallbackErr);
+      throw fallbackErr;
+    }
   }
+}
+
+function formatOptionalConversationContext(
+  conversationHistory?: SolveHistoryTurn[]
+): string {
+  const recentHistory = (conversationHistory || [])
+    .filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0)
+    .slice(-6);
+  if (recentHistory.length === 0) return '';
+  const formatted = recentHistory
+    .map((m) => `${m.role === 'user' ? 'Student' : 'StudyMate AI'}: ${m.text.trim().slice(0, 1200)}`)
+    .join('\n---\n');
+  return `Previous conversation context (use this context if the student refers to earlier topics, examples, or data):\n${formatted}`;
 }
 
 export async function generateExplanation(
   topic: string,
   language: LanguageCode,
-  learningMode: LearningModeId
+  learningMode: LearningModeId,
+  conversationHistory?: SolveHistoryTurn[]
 ): Promise<ExplainResponse> {
-  const ai = getClient();
-  const langInstruction = buildLanguageInstruction(language);
-  const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+  const historySig =
+    conversationHistory && conversationHistory.length > 0
+      ? `::hist=${conversationHistory.length}:${conversationHistory[conversationHistory.length - 1]?.text.slice(0, 80) ?? ''}`
+      : '';
+  const dedupeKey = `explain::${topic.trim().toLowerCase()}::${language}::${learningMode}${historySig}`;
+  return runDeduplicated(
+    dedupeKey,
+    async () => {
+      const ai = getClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const contextBlock = formatOptionalConversationContext(conversationHistory);
+      const prompt = [
+        contextBlock,
+        `Student input (topic, concept, or question): "${topic}"\n\nTeach this clearly and thoroughly for a student.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
-  const response = await generateContentWithFallback(
-    ai,
-    `Student input (topic, concept, or question): "${topic}"\n\nTeach this clearly and thoroughly for a student.`,
+      const response = await generateContentWithFallback(
+        ai,
+        prompt,
     {
       systemInstruction: [
         'You are StudyMate AI, a general-purpose, expert multilingual tutor.',
         GENERAL_PEDAGOGY_GUIDANCE,
         langInstruction,
         modeGuidance,
-        'Break difficult concepts into 4 to 6 clear, progressive steps starting from fundamentals and moving toward deeper concepts. Include a concrete, relatable real-world example and 3 to 4 crisp takeaways.',
+        'Break difficult concepts into 4 to 6 clear, progressive steps starting from fundamentals and moving toward deeper concepts. Include a concrete, relatable real-world example, 3 to 4 crisp takeaways, and a Glossary of 4 to 6 key subject-specific vocabulary terms used in your explanation (each with a crisp definition and short context example).',
       ].join(' '),
       responseMimeType: 'application/json',
       responseSchema: {
@@ -324,6 +799,29 @@ export async function generateExplanation(
             type: Type.ARRAY,
             items: { type: Type.STRING },
           },
+          glossary: {
+            type: Type.ARRAY,
+            description:
+              '4 to 6 essential subject-specific vocabulary terms, acronyms, or concepts appearing in this explanation.',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                term: {
+                  type: Type.STRING,
+                  description: 'Exact key term, acronym, or concept name.',
+                },
+                definition: {
+                  type: Type.STRING,
+                  description: 'Clear, beginner-friendly 1 to 2 sentence definition in the target language.',
+                },
+                contextExample: {
+                  type: Type.STRING,
+                  description: 'Short 1-sentence example showing how the term applies to this topic.',
+                },
+              },
+              required: ['term', 'definition', 'contextExample'],
+            },
+          },
         },
         required: [
           'title',
@@ -332,17 +830,46 @@ export async function generateExplanation(
           'realWorldExample',
           'steps',
           'keyTakeaways',
+          'glossary',
         ],
       },
     }
   );
 
-  const rawText = (response.text ?? '').trim();
-  if (!rawText) {
-    throw new Error('The AI returned an empty explanation. Please try again.');
-  }
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        throw new Error('The AI returned an empty explanation. Please try again.');
+      }
 
-  return parseJsonSafely<ExplainResponse>(rawText);
+      const parsed = parseJsonSafely<ExplainResponse>(rawText);
+      const cleanedGlossary = Array.isArray(parsed.glossary)
+        ? parsed.glossary
+            .filter(
+              (item) =>
+                item &&
+                typeof item.term === 'string' &&
+                item.term.trim().length > 0 &&
+                typeof item.definition === 'string' &&
+                item.definition.trim().length > 0
+            )
+            .slice(0, 8)
+            .map((item) => ({
+              term: item.term.trim(),
+              definition: item.definition.trim(),
+              contextExample:
+                typeof item.contextExample === 'string' && item.contextExample.trim()
+                  ? item.contextExample.trim()
+                  : undefined,
+            }))
+        : [];
+
+      return {
+        ...parsed,
+        glossary: cleanedGlossary,
+      };
+    },
+    true
+  );
 }
 
 interface RawSolvePayload extends SolveResponse {
@@ -410,12 +937,12 @@ const SOLVE_RESPONSE_SCHEMA = {
           work: {
             type: Type.STRING,
             description:
-              'Readable line-by-line math equations, substitutions, intermediate arithmetic, logical trace, or code for this step.',
+              'Readable line-by-line math equations, substitutions, intermediate arithmetic, logical trace, or fenced code block (e.g., ```python\\n...\\n```, ```java\\n...\\n```, ```cpp\\n...\\n```, ```javascript\\n...\\n```) for this step. Keep exact indentation and syntax; do not mix narrative prose inside code fences.',
           },
           explanation: {
             type: Type.STRING,
             description:
-              'Simple-language explanation of WHY this step is performed, the formula/rule used, and how values are substituted.',
+              'Simple-language explanation of WHY this step is performed, the formula/rule used, and how values are substituted. Use inline backticks for code identifiers (e.g., `total_weight`, `System.out.println`).',
           },
         },
         required: ['stepNumber', 'title', 'work', 'explanation'],
@@ -423,7 +950,8 @@ const SOLVE_RESPONSE_SCHEMA = {
     },
     finalAnswer: {
       type: Type.STRING,
-      description: 'The clear, exact final answer or computed result with units if applicable.',
+      description:
+        'The clear, exact final answer or computed result with units if applicable (or a fenced code block with language tag if the final answer is code).',
     },
     verificationTip: {
       type: Type.STRING,
@@ -442,7 +970,8 @@ const SOLVE_RESPONSE_SCHEMA = {
       properties: {
         problemType: {
           type: Type.STRING,
-          description: 'One of: arithmetic, equation, matrix, probability, calculus, general',
+          description:
+            'One of: arithmetic, equation, matrix, probability, calculus, algorithm, combinatorics, graph, dp, general',
         },
         expressionToEvaluate: {
           type: Type.STRING,
@@ -492,6 +1021,189 @@ const SOLVE_RESPONSE_SCHEMA = {
           },
           required: ['originalExpr', 'variable', 'claimedDerivative'],
         },
+        algorithmSpec: {
+          type: Type.OBJECT,
+          description:
+            'Populate whenever solving LCS, Subset Sum, Weighted Interval Scheduling, Prim MST, 0/1 Knapsack, Combinatorics (nCr/nPr/factorial), Shortest Path, or CPU Scheduling so our deterministic algorithmic engine can verify correctness and optimality.',
+          properties: {
+            algorithmType: {
+              type: Type.STRING,
+              description:
+                'One of: lcs, subset_sum, weighted_interval_scheduling, mst_prim, knapsack_01, combinatorics, shortest_path, cpu_scheduling',
+            },
+            stringA: { type: Type.STRING },
+            stringB: { type: Type.STRING },
+            claimedLcsLength: { type: Type.INTEGER },
+            claimedDistinctLcsCount: { type: Type.INTEGER },
+            claimedDistinctLcsStrings: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            numbers: {
+              type: Type.ARRAY,
+              items: { type: Type.NUMBER },
+            },
+            targetSum: { type: Type.NUMBER },
+            claimedSubsetExists: { type: Type.BOOLEAN },
+            claimedSubsets: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.ARRAY,
+                items: { type: Type.NUMBER },
+              },
+            },
+            claimedSubsetCount: { type: Type.INTEGER },
+            requireAllSubsets: { type: Type.BOOLEAN },
+            intervals: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  start: { type: Type.NUMBER },
+                  end: { type: Type.NUMBER },
+                  weight: { type: Type.NUMBER },
+                },
+                required: ['start', 'end', 'weight'],
+              },
+            },
+            claimedMaxWeight: { type: Type.NUMBER },
+            claimedSelectedIntervals: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  start: { type: Type.NUMBER },
+                  end: { type: Type.NUMBER },
+                  weight: { type: Type.NUMBER },
+                },
+                required: ['start', 'end', 'weight'],
+              },
+            },
+            vertices: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            edges: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  u: { type: Type.STRING },
+                  v: { type: Type.STRING },
+                  weight: { type: Type.NUMBER },
+                },
+                required: ['u', 'v', 'weight'],
+              },
+            },
+            startVertex: { type: Type.STRING },
+            claimedMstEdges: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  u: { type: Type.STRING },
+                  v: { type: Type.STRING },
+                  weight: { type: Type.NUMBER },
+                },
+                required: ['u', 'v', 'weight'],
+              },
+            },
+            claimedMstWeight: { type: Type.NUMBER },
+            knapsackCapacity: { type: Type.INTEGER },
+            knapsackItems: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  weight: { type: Type.INTEGER },
+                  value: { type: Type.NUMBER },
+                },
+                required: ['weight', 'value'],
+              },
+            },
+            claimedKnapsackValue: { type: Type.NUMBER },
+            combinatoricsOp: {
+              type: Type.STRING,
+              description: 'One of: nCr, nPr, factorial',
+            },
+            n: { type: Type.INTEGER },
+            r: { type: Type.INTEGER },
+            claimedCount: { type: Type.STRING },
+            sourceVertex: { type: Type.STRING },
+            targetVertex: { type: Type.STRING },
+            claimedShortestDistance: { type: Type.NUMBER },
+            claimedPath: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            schedulingAlgorithm: {
+              type: Type.STRING,
+              description:
+                'One of: fcfs, sjf, srtf, priority_np, priority_p, round_robin',
+            },
+            processes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  pid: { type: Type.STRING },
+                  arrivalTime: { type: Type.NUMBER },
+                  burstTime: { type: Type.NUMBER },
+                  priority: { type: Type.NUMBER },
+                },
+                required: ['pid', 'arrivalTime', 'burstTime'],
+              },
+            },
+            timeQuantum: { type: Type.NUMBER },
+            priorityRule: {
+              type: Type.STRING,
+              description: 'One of: lower_is_higher, higher_is_higher',
+            },
+            contextSwitchTime: { type: Type.NUMBER },
+            claimedAvgWaitingTime: { type: Type.NUMBER },
+            claimedAvgTurnaroundTime: { type: Type.NUMBER },
+            claimedCompletionTimes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  pid: { type: Type.STRING },
+                  value: { type: Type.NUMBER },
+                },
+                required: ['pid', 'value'],
+              },
+            },
+            claimedWaitingTimes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  pid: { type: Type.STRING },
+                  value: { type: Type.NUMBER },
+                },
+                required: ['pid', 'value'],
+              },
+            },
+            claimedTurnaroundTimes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  pid: { type: Type.STRING },
+                  value: { type: Type.NUMBER },
+                },
+                required: ['pid', 'value'],
+              },
+            },
+            claimedExecutionOrder: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+          required: ['algorithmType'],
+        },
       },
       required: ['problemType'],
     },
@@ -526,22 +1238,69 @@ function buildSolveSystemInstruction(
     '3. Explain in a beginner-friendly manner and introduce any formula or rule when it first appears.',
     '4. Use AS MANY STEPS AS NECESSARY — NEVER cap steps and NEVER bundle multiple separate calculations into one step. Each item in `steps` must represent ONE atomic calculation or transformation.',
     '5. For lengthy or multi-part problems, group steps using `stage`. For every important step, show exact work in `work` and explain WHY it is done, the formula used, and how values are substituted in `explanation`.',
-    '6. Actually SOLVE the problem completely. Double-check every sign, fraction, matrix row-by-column dot product, and probability denominator before finalizing.',
-    '7. Populate `verificationSpec` accurately in standard `mathjs` syntax (`*`, `/`, `^`, `[[a,b],[c,d]]`) so our independent deterministic calculator can verify your result and intermediate steps. For equations, always include `equationLhs`, `equationRhs`, `variableName`, and all `candidateSolutions`. For arithmetic/matrices/probability, always include `expressionToEvaluate`, `expectedNumericOrMatrixResult`, and `intermediateChecks`.',
-    '8. At the end, clearly provide: `finalAnswer`, `verificationTip`, and `keyConceptLearned`.',
+    '6. Actually SOLVE the problem completely. Double-check every sign, fraction, matrix row-by-column dot product, probability denominator, DP transition, subset case, distinct count (never double-count duplicates or miss valid cases), and graph edge weight before finalizing.',
+    '7. Populate `verificationSpec` accurately in standard `mathjs` syntax (`*`, `/`, `^`, `[[a,b],[c,d]]`) so our independent deterministic verifier can check your result and intermediate steps. For equations, include `equationLhs`, `equationRhs`, `variableName`, and all `candidateSolutions`. For arithmetic/matrices/probability, include `expressionToEvaluate`, `expectedNumericOrMatrixResult`, and `intermediateChecks`. For algorithmic/DP/graph/combinatorics/OS scheduling problems (LCS with distinct LCS strings & count, Subset Sum with all valid subsets, Weighted Interval Scheduling with globally optimal schedule & max weight, Prim\'s MST with BOTH selected edges in selection order and total weight clearly stated in `finalAnswer`, 0/1 Knapsack, nCr/nPr, Dijkstra shortest path, and CPU Scheduling — FCFS, SJF, SRTF, Non-Preemptive Priority, Preemptive Priority, Round Robin), set `problemType` appropriately (`algorithm`, `dp`, `graph`, or `combinatorics`) and ALWAYS populate `verificationSpec.algorithmSpec` with exact problem inputs and claimed outputs (for CPU Scheduling, set `algorithmType: "cpu_scheduling"`, `schedulingAlgorithm`, exact `processes`, `timeQuantum`/`priorityRule`/`contextSwitchTime` if applicable, Gantt execution order, CT, TAT = CT - AT, WT = TAT - BT, `claimedAvgWaitingTime`, and `claimedAvgTurnaroundTime`).',
+    '8. CODE FORMATTING RULE (ALL PROGRAMMING LANGUAGES): Whenever a step or final answer contains code in ANY language (Python, Java, C, C++, JavaScript, TypeScript, Go, Rust, C#, SQL, Bash, HTML, CSS, etc.), wrap code inside `work` or `finalAnswer` in a standard fenced markdown block with the exact language tag (e.g., ```python, ```java, ```c, ```cpp, ```javascript, ```sql), preserve exact indentation, line breaks, operators, brackets, comments, strings, and identifiers (never split or add spaces inside `total_weight`, `next_node`, `System.out.println`, `console.log`), and keep narrative explanations separate in `explanation` (referencing code symbols in inline backticks like `total_weight`).',
+    '9. CONVERSATION CONTEXT RETENTION: If prior conversation turns are supplied and the student refers back to an earlier problem (e.g. "solve the same problem using non-preemptive scheduling", "now with time quantum 2"), reuse the exact process table, numbers, or equations from the prior conversation rather than asking them to re-enter data.',
+    '10. At the end, clearly provide: `finalAnswer`, `verificationTip`, and `keyConceptLearned`.',
   ].join(' ');
+}
+
+export interface SolveHistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export function buildContextAwareSolvePrompt(
+  questionText: string,
+  conversationHistory?: SolveHistoryTurn[]
+): string {
+  const cleanQuestion = questionText.trim();
+  const recentHistory = (conversationHistory || [])
+    .filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0)
+    .slice(-6);
+
+  if (recentHistory.length === 0) {
+    return `Read this entire student question or problem carefully. Do not invent missing values. If it is ambiguous, ask for clarification; otherwise teach and solve it completely step by step:\n"${cleanQuestion}"`;
+  }
+
+  const formattedHistory = recentHistory
+    .map((m) => `${m.role === 'user' ? 'Student' : 'StudyMate AI'}: ${m.text.trim().slice(0, 1500)}`)
+    .join('\n---\n');
+
+  return [
+    'Previous conversation context (use any process table, parameters, equations, or numbers defined earlier if the student refers back to the same problem or a variation):',
+    formattedHistory,
+    '',
+    `Current student request: "${cleanQuestion}"`,
+    '',
+    'If the student asks to re-solve "the same problem", "that problem", "above", or switches algorithms/rules (such as non-preemptive vs preemptive or changing time quantum), extract the exact inputs from the previous conversation context above and solve completely without asking them to repeat the data. Only ask for clarification if essential parameters are absent from BOTH the current request and the prior context.',
+  ].join('\n');
 }
 
 export async function solveQuestion(
   questionText: string,
   image: { mimeType: 'image/png' | 'image/jpeg'; data: string } | undefined,
   language: LanguageCode,
-  learningMode: LearningModeId
+  learningMode: LearningModeId,
+  conversationHistory?: SolveHistoryTurn[]
 ): Promise<SolveResponse> {
-  const ai = getClient();
-  const langInstruction = buildLanguageInstruction(language);
-  const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-  const systemInstruction = buildSolveSystemInstruction(langInstruction, modeGuidance);
+  const imageSig = image
+    ? `${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}`
+    : '';
+  const historySig =
+    conversationHistory && conversationHistory.length > 0
+      ? `::hist=${conversationHistory.length}:${conversationHistory[conversationHistory.length - 1]?.text.slice(0, 80) ?? ''}`
+      : '';
+  const dedupeKey = `solve::${questionText.trim().toLowerCase()}::${language}::${learningMode}::${imageSig}${historySig}`;
+
+  return runDeduplicated(
+    dedupeKey,
+    async () => {
+      const ai = getClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const systemInstruction = buildSolveSystemInstruction(langInstruction, modeGuidance);
 
   const parts: Part[] = [];
   if (image) {
@@ -557,7 +1316,7 @@ export async function solveQuestion(
     ? questionText
       ? `Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions), following these extra student instructions: "${questionText}". If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.`
       : 'Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions). If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.'
-    : `Read this entire student question or problem carefully. Do not invent missing values. If it is ambiguous, ask for clarification; otherwise teach and solve it completely step by step:\n"${questionText}"`;
+    : buildContextAwareSolvePrompt(questionText, conversationHistory);
 
   parts.push({ text: textPrompt });
 
@@ -602,12 +1361,12 @@ export async function solveQuestion(
     const repairPrompt = [
       `Original student input: "${questionText || parsed.detectedQuestion}"`,
       `Your previous answer was: "${parsed.finalAnswer}"`,
-      `Independent deterministic calculation check FAILED with these exact errors:`,
+      `Independent deterministic verification FAILED with these exact discrepancies:`,
       ...verification.discrepancies.map((d) => `- ${d}`),
       verification.computedResult
-        ? `Deterministic mathjs evaluation produced: ${verification.computedResult}`
+        ? `Deterministic exact evaluation/algorithmic check produced: ${verification.computedResult}`
         : '',
-      'Carefully re-solve the entire problem from scratch, fix every flawed intermediate calculation and final answer, explain every step clearly, and output a corrected JSON solution and `verificationSpec`.',
+      'Carefully re-solve the entire problem from scratch, fix every flawed intermediate step, finalAnswer, and `verificationSpec` (including `algorithmSpec` with exact distinct counts, complete valid subsets, globally optimal schedule, or all selected MST edges and total weight if applicable). Explain every step clearly.',
     ]
       .filter(Boolean)
       .join('\n');
@@ -649,167 +1408,616 @@ export async function solveQuestion(
     }
   }
 
-  const { verificationSpec: _ignored, ...cleanResponse } = parsed;
-  return {
-    ...cleanResponse,
-    verificationStatus: verification.status,
-    verificationDetails: verification.details,
-    verifiedComputedResult: verification.computedResult,
-  };
+      const finalVerificationDetails =
+        verification.status === 'failed' &&
+        verification.computedResult &&
+        !verification.details.includes(verification.computedResult)
+          ? `${verification.details} Corrected deterministic result: ${verification.computedResult}.`
+          : verification.details;
+
+      const { verificationSpec: _ignored, ...cleanResponse } = parsed;
+      return {
+        ...cleanResponse,
+        verificationStatus: verification.status,
+        verificationDetails: finalVerificationDetails,
+        verifiedComputedResult: verification.computedResult,
+      };
+    },
+    true
+  );
+}
+
+export function buildSmartNotesPrompt(
+  topic: string,
+  learningMode: LearningModeId
+): string {
+  const modeNote =
+    learningMode === 'new'
+      ? 'Keep explanations in simple, beginner-friendly language with everyday analogies before formal terms, while still covering every single requested topic in full.'
+      : learningMode === 'revision'
+        ? 'Emphasize high-yield exam takeaways, key distinctions, common mistakes, and conceptual traps while covering every single requested topic thoroughly.'
+        : 'Progress logically step by step and cover every single requested topic thoroughly.';
+
+  return [
+    `Student request: "${topic}"`,
+    '',
+    'Generate comprehensive, well-structured smart study notes that address EVERY topic, subtopic, comparison, diagram/flow, example, conceptual trap, and revision requirement explicitly requested above.',
+    modeNote,
+    'Do NOT omit or skip any requested topic to make the notes shorter. Use Markdown tables for comparisons, fenced ```text flow/state-transition diagrams where processes or architectures are involved, beginner-friendly examples in every section, and conclude with a Quick Revision Summary section and active-recall checklist.',
+  ].join('\n');
+}
+
+export function buildSmartNotesSystemInstruction(
+  langInstruction: string,
+  modeGuidance: string,
+  learningMode: LearningModeId
+): string {
+  return [
+    'You are StudyMate AI, a comprehensive, crystal-clear multilingual academic study coach creating high-retention, exam-ready and beginner-accessible revision notes.',
+    GENERAL_PEDAGOGY_GUIDANCE,
+    langInstruction,
+    modeGuidance,
+    learningMode === 'new'
+      ? 'BEGINNER-FRIENDLY LANGUAGE RULE: Use plain, intuitive everyday wording and analogies before introducing formal jargon, and unpack every technical term immediately without omitting any requested subtopic.'
+      : '',
+    'SMART NOTES QUALITY & COMPLETENESS RULES:',
+    '1. COMPLETE TOPIC COVERAGE (NO OMISSIONS): Identify EVERY topic, subtopic, comparison, diagram, exam point, and example explicitly requested in the student input. Create as many structured `sections` as needed (do NOT cap at 3-4 sections when multiple topics are requested, and NEVER drop or compress away a requested topic just to shorten the notes).',
+    '2. MEANINGFUL EXPLANATIONS (NO SHALLOW DEFINITIONS): In each section `summary`, explain WHAT the concept is, WHY it exists, and HOW it works internally in clear, substantive prose. In `bullets`, list concrete mechanisms, components, steps, rules, or properties (typically 4-8 informative bullets per rich topic, avoiding vague 1-liners).',
+    '3. TABLES FOR COMPARISONS: Whenever comparing two or more concepts, mechanisms, modes, or policies (e.g., Process vs Thread, Program vs Process, Preemptive vs Non-Preemptive, Paging vs Segmentation), include a clean Markdown pipe table (`| Aspect | Concept A | Concept B |\\n| --- | --- | --- |`) inside `section.summary`.',
+    '4. DIAGRAMS & TEXT-BASED FLOWS: Whenever a topic involves a lifecycle, state transition, architecture, pipeline, or step-by-step sequence, include a clean fenced text diagram block (e.g., ```text\\n[New] --(admitted)--> [Ready] --(dispatch)--> [Running] --> [Terminated]\\n```) using crisp ASCII arrows (`-->`, `<-->`, `+-->`) inside `section.summary`, and explain every state/step and transition trigger clearly.',
+    '5. EXAM CONCEPTS, COMMON MISTAKES & CONCEPTUAL TRAPS: Whenever requested (or in Exam Revision Mode), include dedicated, explicit coverage of high-yield exam concepts, common student mistakes, and conceptual traps, stating both the misconception and why the correct principle holds.',
+    '6. BEGINNER-FRIENDLY EXAMPLES: Every section MUST include a concrete, easy-to-follow `example` (analogy, worked trace, real-world scenario, formula walkthrough, or short code snippet) that helps beginners see the concept in action.',
+    '7. DOMAIN THOROUGHNESS (E.G. OPERATING SYSTEMS): When technical/OS process topics are requested, ensure full technical completeness: (a) Process State Transitions must cover New, Ready, Running, Waiting/Blocked, and Terminated (plus Suspended states when relevant) with transition triggers and a state diagram; (b) PCB contents must cover all standard fields (PID/PPID, Process State, Program Counter, CPU Registers/Stack Pointer, Scheduling Info, Memory Management Info, Accounting Info, I/O Status & Open Files) and their purpose; (c) Context Switching must detail every step (trap/interrupt -> kernel mode -> save context to PCB -> queue/scheduler selection -> restore next PCB & registers/memory map/TLB impact -> user mode -> resume) plus overhead cost; (d) Process vs Thread must include a structured comparison table.',
+    '8. QUICK REVISION SUMMARY & ZERO FILLER: Avoid unnecessary repetition across `overview`, `summary`, `bullets`, and `keyDefinitions`. End `sections` with a focused final `"Quick Revision Summary"` section synthesizing key takeaways and relationships at a glance, populate `keyDefinitions` with crisp definitions for all important terms introduced, and write a concrete active-recall `quickReviewChecklist` covering all requested topics.',
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 export async function generateSmartNotes(
   topic: string,
   language: LanguageCode,
-  learningMode: LearningModeId
+  learningMode: LearningModeId,
+  conversationHistory?: SolveHistoryTurn[]
 ): Promise<SmartNotesResponse> {
-  const ai = getClient();
-  const langInstruction = buildLanguageInstruction(language);
-  const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-
-  const response = await generateContentWithFallback(
-    ai,
-    `Student input (topic, concept, or question): "${topic}"\n\nCreate structured, easy-to-revise smart study notes covering fundamentals through key advanced points.`,
-    {
-      systemInstruction: [
-        'You are StudyMate AI, a general-purpose multilingual academic study coach.',
-        GENERAL_PEDAGOGY_GUIDANCE,
+  const historySig =
+    conversationHistory && conversationHistory.length > 0
+      ? `::hist=${conversationHistory.length}:${conversationHistory[conversationHistory.length - 1]?.text.slice(0, 80) ?? ''}`
+      : '';
+  const dedupeKey = `notes::${topic.trim().toLowerCase()}::${language}::${learningMode}${historySig}`;
+  return runDeduplicated(
+    dedupeKey,
+    async () => {
+      const ai = getClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const contextBlock = formatOptionalConversationContext(conversationHistory);
+      const basePrompt = buildSmartNotesPrompt(topic, learningMode);
+      const prompt = contextBlock ? `${contextBlock}\n\n${basePrompt}` : basePrompt;
+      const systemInstruction = buildSmartNotesSystemInstruction(
         langInstruction,
         modeGuidance,
-        'Produce well-organized revision notes with 3 to 4 structured sections progressing from core foundations to deeper concepts (each with a heading, brief summary, 3 to 5 crisp bullet points, and a concrete example or code/formula snippet), 4 to 6 key definitions, and a 3 to 5 item quick review checklist.',
-      ].join(' '),
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          detectedLanguage: {
-            type: Type.STRING,
-            description: 'Human-readable name of the detected/used response language.',
-          },
-          topicTitle: { type: Type.STRING },
-          overview: { type: Type.STRING },
-          sections: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                heading: { type: Type.STRING },
-                summary: { type: Type.STRING },
-                bullets: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
+        learningMode
+      );
+
+      const response = await generateContentWithFallback(
+        ai,
+        prompt,
+        {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedLanguage: {
+                type: Type.STRING,
+                description: 'Human-readable name of the detected/used response language.',
+              },
+              topicTitle: {
+                type: Type.STRING,
+                description: 'Clear, accurate title reflecting all requested topics.',
+              },
+              overview: {
+                type: Type.STRING,
+                description:
+                  'Concise high-level orientation explaining how the covered topics connect together, without repeating section details verbatim.',
+              },
+              sections: {
+                type: Type.ARRAY,
+                description:
+                  'Ordered list of structured sections covering EVERY topic and subtopic explicitly requested by the user (use as many sections as needed; never omit requested topics to save space), plus exam traps if requested and a concluding Quick Revision Summary section.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    heading: {
+                      type: Type.STRING,
+                      description: 'Clear section heading naming the specific topic/subtopic.',
+                    },
+                    summary: {
+                      type: Type.STRING,
+                      description:
+                        'Substantive conceptual explanation of what it is, why it matters, and how it works. Include Markdown pipe tables (| Col | Col |\\n| --- | --- |) for comparisons and fenced ```text flow/state-transition diagrams where processes, lifecycles, or architectures apply.',
+                    },
+                    bullets: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description:
+                        'Substantive, non-repetitive bullet points detailing mechanisms, components, transition triggers, rules, or pitfalls.',
+                    },
+                    example: {
+                      type: Type.STRING,
+                      description:
+                        'Concrete beginner-friendly walkthrough, everyday analogy, trace, or short code/formula example illustrating the concept.',
+                    },
+                  },
+                  required: ['heading', 'summary', 'bullets', 'example'],
                 },
-                example: { type: Type.STRING },
               },
-              required: ['heading', 'summary', 'bullets', 'example'],
-            },
-          },
-          keyDefinitions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                term: { type: Type.STRING },
-                definition: { type: Type.STRING },
+              keyDefinitions: {
+                type: Type.ARRAY,
+                description:
+                  'Crisp formal definitions for all important technical terms covered across the requested topics.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    term: { type: Type.STRING },
+                    definition: { type: Type.STRING },
+                  },
+                  required: ['term', 'definition'],
+                },
               },
-              required: ['term', 'definition'],
+              quickReviewChecklist: {
+                type: Type.ARRAY,
+                description:
+                  'Actionable active-recall revision checklist items covering every requested topic, comparison, and exam trap.',
+                items: { type: Type.STRING },
+              },
             },
-          },
-          quickReviewChecklist: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
+            required: ['topicTitle', 'overview', 'sections', 'keyDefinitions', 'quickReviewChecklist'],
           },
         },
-        required: ['topicTitle', 'overview', 'sections', 'keyDefinitions', 'quickReviewChecklist'],
-      },
-    }
+        ThinkingLevel.MEDIUM
+      );
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        throw new Error('The AI returned empty notes. Please try again.');
+      }
+
+      const parsed = parseJsonSafely<SmartNotesResponse>(rawText);
+      return {
+        detectedLanguage: parsed.detectedLanguage,
+        topicTitle: (parsed.topicTitle || topic).trim(),
+        overview: (parsed.overview || '').trim(),
+        sections: Array.isArray(parsed.sections)
+          ? parsed.sections.map((section) => ({
+              heading: String(section?.heading || '').trim(),
+              summary: String(section?.summary || '').trim(),
+              bullets: Array.isArray(section?.bullets)
+                ? section.bullets.map((b) => String(b || '').trim()).filter(Boolean)
+                : [],
+              example: String(section?.example || '').trim(),
+            }))
+          : [],
+        keyDefinitions: Array.isArray(parsed.keyDefinitions)
+          ? parsed.keyDefinitions
+              .map((def) => ({
+                term: String(def?.term || '').trim(),
+                definition: String(def?.definition || '').trim(),
+              }))
+              .filter((def) => def.term && def.definition)
+          : [],
+        quickReviewChecklist: Array.isArray(parsed.quickReviewChecklist)
+          ? parsed.quickReviewChecklist.map((item) => String(item || '').trim()).filter(Boolean)
+          : [],
+      };
+    },
+    true
   );
-
-  const rawText = (response.text ?? '').trim();
-  if (!rawText) {
-    throw new Error('The AI returned empty notes. Please try again.');
-  }
-
-  return parseJsonSafely<SmartNotesResponse>(rawText);
 }
 
 export async function generateQuiz(
   topic: string,
   language: LanguageCode,
-  learningMode: LearningModeId
+  learningMode: LearningModeId,
+  conversationHistory?: SolveHistoryTurn[]
 ): Promise<QuizResponse> {
   const ai = getClient();
   const langInstruction = buildLanguageInstruction(language);
   const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+  const contextBlock = formatOptionalConversationContext(conversationHistory);
 
-  const response = await generateContentWithFallback(
-    ai,
-    `Student input (topic, concept, or question): "${topic}"\n\nGenerate a 5-question multiple-choice quiz testing both foundational understanding and applied reasoning on this subject.`,
-    {
-      systemInstruction: [
-        'You are StudyMate AI, a general-purpose educational assessment designer.',
-        GENERAL_PEDAGOGY_GUIDANCE,
-        langInstruction,
-        modeGuidance,
-        'Create EXACTLY 5 multiple-choice questions progressing from foundational recall to conceptual application. Each question MUST have EXACTLY 4 distinct options, a valid 0-based correctIndex (0, 1, 2, or 3), and a clear educational explanation stating why the correct answer is right.',
-      ].join(' '),
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          detectedLanguage: {
-            type: Type.STRING,
-            description: 'Human-readable name of the detected/used response language.',
-          },
-          topicTitle: { type: Type.STRING },
-          questions: {
-            type: Type.ARRAY,
-            items: {
+  const quizSystemInstruction = [
+    'You are StudyMate AI, a general-purpose educational assessment designer.',
+    GENERAL_PEDAGOGY_GUIDANCE,
+    langInstruction,
+    modeGuidance,
+    'QUIZ ACCURACY & VALIDATION RULES:',
+    '1. Create multiple-choice questions progressing from foundational recall to applied problem solving. Each question MUST have EXACTLY 4 genuinely distinct options, a valid 0-based `correctIndex` (0, 1, 2, or 3), and a clear educational `explanation` agreeing 100% with `options[correctIndex]`.',
+    '2. NUMERICAL / MATHEMATICAL / ALGORITHMIC MCQS: Calculate the exact answer FIRST before writing options. Ensure EXACTLY ONE option matches the verified numerical answer (never put two equivalent values like "8/3" and "2.67" or "0.5" and "50%", and never omit the true answer).',
+    '3. MANDATORY VERIFICATION METADATA: Whenever ANY question is numerical, mathematical, algebraic, probabilistic, combinatorial, algorithmic, or CPU scheduling, populate EITHER `schedulingSpec` (with `isSchedulingNumerical: true`, `algorithm`, `processes`, `askedMetric`) OR `verificationSpec` so our deterministic engine can independently verify the answer. Inside `verificationSpec`, ALWAYS use concrete numerical `mathjs` syntax in `expressionToEvaluate` (e.g., "0.8 * (20 + 100) + 0.2 * (20 + 200)", "32 - log2(64) - log2(32)", "combinations(5, 2)"; NEVER a bare constant like "21", NEVER symbolic variable names like "n" or "k", and NEVER unsupported functions like "integrate(...)" or "limit(...)"), OR provide `equationLhs`/`equationRhs`/`variableName`/`candidateSolutions`, `derivativeCheck`, or `algorithmSpec`. Omit `schedulingSpec` and `verificationSpec` ONLY on purely conceptual, theoretical, or asymptotic Big-O questions; avoid numerical stateful-trace questions (like manual page-fault arrays) unless expressible via `schedulingSpec`, `algorithmSpec`, or a concrete `mathjs` expression.',
+    '4. ZERO CONTRADICTIONS OR HEDGING: Never write self-corrections or hedging in `explanation` (e.g., "wait, actually", "let me recalculate", "none of the options", "closest value"). Your explanation, `correctIndex`, option text, and verification calculation must all agree identically.',
+    '5. CONCISE & BOUNDED JSON OUTPUT: Keep every `question` focused (1–3 sentences), every option concise, and every `explanation` crisp (2–3 sentences, under 350 characters). Never repeat text, emit trailing whitespace loops, or add filler.',
+  ].join(' ');
+
+  const quizResponseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      detectedLanguage: {
+        type: Type.STRING,
+        description: 'Human-readable name of the detected/used response language.',
+      },
+      topicTitle: {
+        type: Type.STRING,
+        description: 'Concise quiz title.',
+      },
+      questions: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.INTEGER },
+            question: {
+              type: Type.STRING,
+              description: 'Concise question stem (1 to 3 sentences).',
+            },
+            options: {
+              type: Type.ARRAY,
+              description: 'Exactly 4 short, distinct answer options.',
+              items: { type: Type.STRING },
+            },
+            correctIndex: { type: Type.INTEGER },
+            explanation: {
+              type: Type.STRING,
+              description: 'Clear, concise 2 to 3 sentence explanation under 350 characters.',
+            },
+            schedulingSpec: {
               type: Type.OBJECT,
+              description:
+                'Populate ONLY when this quiz question is a CPU Scheduling numerical calculation.',
               properties: {
-                id: { type: Type.INTEGER },
-                question: { type: Type.STRING },
-                options: {
+                isSchedulingNumerical: { type: Type.BOOLEAN },
+                algorithm: {
+                  type: Type.STRING,
+                  description: 'One of: fcfs, sjf, srtf, priority_np, priority_p, round_robin',
+                },
+                processes: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      pid: { type: Type.STRING },
+                      arrivalTime: { type: Type.NUMBER },
+                      burstTime: { type: Type.NUMBER },
+                      priority: { type: Type.NUMBER },
+                    },
+                    required: ['pid', 'arrivalTime', 'burstTime'],
+                  },
+                },
+                timeQuantum: { type: Type.NUMBER },
+                priorityRule: {
+                  type: Type.STRING,
+                  description: 'One of: lower_is_higher, higher_is_higher',
+                },
+                contextSwitchTime: { type: Type.NUMBER },
+                askedMetric: {
+                  type: Type.STRING,
+                  description:
+                    'One of: awt, atat, ct_of_process, wt_of_process, tat_of_process, ct_map, wt_map, tat_map, order, context_switches',
+                },
+                targetProcessId: { type: Type.STRING },
+              },
+            },
+            verificationSpec: {
+              type: Type.OBJECT,
+              description:
+                'Populate ONLY when this quiz question requires numerical, algebraic, probability, calculus, or algorithmic calculation.',
+              properties: {
+                problemType: {
+                  type: Type.STRING,
+                  description:
+                    'One of: arithmetic, equation, matrix, probability, calculus, algorithm, combinatorics, graph, dp',
+                },
+                expressionToEvaluate: {
+                  type: Type.STRING,
+                  description:
+                    'Concrete numerical mathjs expression (e.g., "0.8*(20+100)+0.2*(20+200)", "32 - log2(64) - log2(32)"). NEVER a single constant or prose.',
+                },
+                expectedNumericOrMatrixResult: {
+                  type: Type.STRING,
+                  description:
+                    'Pure mathjs number/fraction/matrix with NO units or prose (e.g., "140", "11/8", "[[4,4],[10,8]]").',
+                },
+                equationLhs: {
+                  type: Type.STRING,
+                  description: 'Left-hand side of equation in mathjs syntax (e.g., "2*x + 6").',
+                },
+                equationRhs: {
+                  type: Type.STRING,
+                  description: 'Right-hand side of equation in mathjs syntax (e.g., "14").',
+                },
+                variableName: { type: Type.STRING },
+                candidateSolutions: {
                   type: Type.ARRAY,
                   items: { type: Type.STRING },
+                  description: 'Pure mathjs numbers/fractions solved for variableName (e.g., ["4"]).',
                 },
-                correctIndex: { type: Type.INTEGER },
-                explanation: { type: Type.STRING },
+                derivativeCheck: {
+                  type: Type.OBJECT,
+                  properties: {
+                    originalExpr: { type: Type.STRING },
+                    variable: { type: Type.STRING },
+                    claimedDerivative: { type: Type.STRING },
+                  },
+                },
+                algorithmSpec: {
+                  type: Type.OBJECT,
+                  properties: {
+                    algorithmType: {
+                      type: Type.STRING,
+                      description:
+                        'One of: lcs, subset_sum, weighted_interval_scheduling, mst_prim, knapsack_01, combinatorics, shortest_path',
+                    },
+                    stringA: { type: Type.STRING },
+                    stringB: { type: Type.STRING },
+                    claimedLcsLength: { type: Type.INTEGER },
+                    claimedDistinctLcsCount: { type: Type.INTEGER },
+                    claimedDistinctLcsStrings: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    numbers: {
+                      type: Type.ARRAY,
+                      items: { type: Type.NUMBER },
+                    },
+                    targetSum: { type: Type.NUMBER },
+                    claimedSubsetExists: { type: Type.BOOLEAN },
+                    claimedSubsets: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.ARRAY,
+                        items: { type: Type.NUMBER },
+                      },
+                    },
+                    claimedSubsetCount: { type: Type.INTEGER },
+                    intervals: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          start: { type: Type.NUMBER },
+                          end: { type: Type.NUMBER },
+                          weight: { type: Type.NUMBER },
+                        },
+                      },
+                    },
+                    claimedMaxWeight: { type: Type.NUMBER },
+                    vertices: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    edges: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          u: { type: Type.STRING },
+                          v: { type: Type.STRING },
+                          weight: { type: Type.NUMBER },
+                        },
+                      },
+                    },
+                    startVertex: { type: Type.STRING },
+                    claimedMstWeight: { type: Type.NUMBER },
+                    sourceVertex: { type: Type.STRING },
+                    targetVertex: { type: Type.STRING },
+                    claimedShortestDistance: { type: Type.NUMBER },
+                    combinatoricsOp: {
+                      type: Type.STRING,
+                      description: 'One of: nCr, nPr, factorial',
+                    },
+                    n: { type: Type.INTEGER },
+                    r: { type: Type.INTEGER },
+                    claimedCount: { type: Type.STRING },
+                    knapsackCapacity: { type: Type.INTEGER },
+                    knapsackItems: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          weight: { type: Type.INTEGER },
+                          value: { type: Type.NUMBER },
+                        },
+                      },
+                    },
+                    claimedKnapsackValue: { type: Type.NUMBER },
+                  },
+                },
               },
-              required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
             },
           },
+          required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
         },
-        required: ['topicTitle', 'questions'],
       },
-    }
-  );
+    },
+    required: ['topicTitle', 'questions'],
+  };
 
-  const rawText = (response.text ?? '').trim();
-  if (!rawText) {
-    throw new Error('The AI returned an empty quiz. Please try again.');
+  const TARGET_COUNT = 5;
+  const MAX_ATTEMPTS = 4;
+  const TOTAL_BUDGET_MS = 65_000;
+  const startedAt = Date.now();
+
+  const acceptedQuestions: Array<{
+    id: number;
+    question: string;
+    options: string[];
+    correctIndex: number;
+    explanation: string;
+  }> = [];
+  const seenStems = new Set<string>();
+
+  let detectedLanguage: string | undefined;
+  let topicTitle = '';
+  let rejectionFeedback: string[] = [];
+  let sawParseOrTruncationFailure = false;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS && acceptedQuestions.length < TARGET_COUNT; attempt++) {
+    const remainingBudgetMs = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+    if (remainingBudgetMs < 5_000) {
+      break;
+    }
+
+    const needed = TARGET_COUNT - acceptedQuestions.length;
+    const requestCount = attempt === 1 ? TARGET_COUNT : Math.min(TARGET_COUNT, needed + 2);
+    const promptParts = [
+      contextBlock,
+      `Student input (topic, concept, or question): "${topic}"`,
+      attempt === 1
+        ? `Generate a ${TARGET_COUNT}-question multiple-choice quiz testing both foundational understanding and applied reasoning on this subject.`
+        : `We still need ${needed} more verified question(s). Generate ${requestCount} replacement multiple-choice question(s) on this subject that DO NOT repeat these already-accepted questions:\n${acceptedQuestions.map((q, i) => `${i + 1}. ${q.question}`).join('\n')}`,
+      rejectionFeedback.length > 0
+        ? `PREVIOUS ATTEMPT ISSUES (fix EVERY issue below; populate concrete mathjs expressions/schedulingSpec for numericals, or use clear conceptual questions without verificationSpec; keep text concise and valid JSON):\n${rejectionFeedback.join('\n')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const perAttemptTimeoutMs = Math.min(30_000, remainingBudgetMs);
+    const thinkingLevel =
+      attempt === 1 && !sawParseOrTruncationFailure ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM;
+
+    let streamRes: StreamedContentResult;
+    try {
+      streamRes = await generateQuizStreamWithFallback(
+        ai,
+        promptParts,
+        {
+          systemInstruction: quizSystemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: quizResponseSchema,
+        },
+        thinkingLevel,
+        {
+          timeoutMs: perAttemptTimeoutMs,
+          maxChars: 28_000,
+          maxSingleStringLength: 6_000,
+        }
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/timed out/i.test(msg)) {
+        sawParseOrTruncationFailure = true;
+        rejectionFeedback = [
+          '- Previous attempt took too long. Return concise questions, options, and short explanations under 250 characters.',
+        ];
+        continue;
+      }
+      throw err;
+    }
+
+    const rawText = streamRes.text;
+    if (!rawText) {
+      sawParseOrTruncationFailure = true;
+      rejectionFeedback = ['- Previous response was empty. Return complete valid JSON questions.'];
+      continue;
+    }
+
+    const parsed = parseQuizPayloadSafely(rawText, { isTruncated: streamRes.truncated });
+    if (parsed.wasTruncatedOrMalformed) {
+      sawParseOrTruncationFailure = true;
+    }
+    if (!detectedLanguage && parsed.detectedLanguage) {
+      detectedLanguage = parsed.detectedLanguage;
+    }
+    if (!topicTitle && parsed.topicTitle) {
+      topicTitle = parsed.topicTitle;
+    }
+
+    const candidates = parsed.questions;
+    const currentFeedback: string[] = [];
+
+    if (parsed.wasTruncatedOrMalformed) {
+      currentFeedback.push(
+        '- Previous JSON output was truncated or malformed. Keep every explanation under 250 characters and avoid repetition.'
+      );
+    }
+
+    for (const rawQ of candidates) {
+      if (acceptedQuestions.length >= TARGET_COUNT) break;
+      if (!rawQ || typeof rawQ.question !== 'string' || !Array.isArray(rawQ.options)) {
+        currentFeedback.push('- Candidate question missed required `question` or `options` array.');
+        continue;
+      }
+
+      const normStem = rawQ.question.trim().toLowerCase();
+      if (!normStem || seenStems.has(normStem)) {
+        continue;
+      }
+
+      const candidate: QuizCandidateQuestion = {
+        id: rawQ.id,
+        question: rawQ.question.trim(),
+        options: rawQ.options.map((o) => String(o ?? '').trim()).slice(0, 4),
+        correctIndex:
+          typeof rawQ.correctIndex === 'number' && Number.isInteger(rawQ.correctIndex)
+            ? rawQ.correctIndex
+            : -1,
+        explanation: (rawQ.explanation || '').trim(),
+        schedulingSpec: rawQ.schedulingSpec,
+        verificationSpec: rawQ.verificationSpec,
+      };
+
+      const validation = validateQuizQuestion(candidate);
+      if (validation.valid) {
+        seenStems.add(normStem);
+        acceptedQuestions.push({
+          id: acceptedQuestions.length + 1,
+          question: candidate.question,
+          options: candidate.options,
+          correctIndex: candidate.correctIndex,
+          explanation: candidate.explanation,
+        });
+        continue;
+      }
+
+      const repaired = repairNumericalQuizQuestion(candidate);
+      if (repaired && validateQuizQuestion(repaired).valid) {
+        seenStems.add(normStem);
+        acceptedQuestions.push({
+          id: acceptedQuestions.length + 1,
+          question: repaired.question.trim(),
+          options: repaired.options,
+          correctIndex: repaired.correctIndex,
+          explanation: repaired.explanation.trim(),
+        });
+        continue;
+      }
+
+      currentFeedback.push(
+        `- Rejected "${candidate.question.slice(0, 110)}": ${validation.errors.join(' ')}`
+      );
+    }
+
+    rejectionFeedback = currentFeedback;
   }
 
-  const parsed = parseJsonSafely<QuizResponse>(rawText);
-  const normalizedQuestions = (parsed.questions || []).slice(0, 5).map((q, idx) => ({
-    id: idx + 1,
-    question: q.question,
-    options: (q.options || []).slice(0, 4),
-    correctIndex:
-      typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < 4
-        ? q.correctIndex
-        : 0,
-    explanation: q.explanation,
-  }));
-
-  if (normalizedQuestions.length === 0) {
-    throw new Error('Could not generate valid quiz questions. Please try again.');
+  if (acceptedQuestions.length < TARGET_COUNT) {
+    if (sawParseOrTruncationFailure && acceptedQuestions.length === 0) {
+      throw new Error(
+        'Could not generate a complete quiz because the AI response was incomplete. Please try again.'
+      );
+    }
+    throw new Error(
+      `Could not verify a mathematically accurate ${TARGET_COUNT}-question quiz (${acceptedQuestions.length}/${TARGET_COUNT} verified). Please try again.`
+    );
   }
 
   return {
-    detectedLanguage: parsed.detectedLanguage,
-    topicTitle: parsed.topicTitle || topic,
-    questions: normalizedQuestions,
+    detectedLanguage,
+    topicTitle: topicTitle || topic,
+    questions: acceptedQuestions,
   };
 }
 
@@ -854,10 +2062,10 @@ export async function generateChatReply(
         langInstruction,
         modeGuidance,
         'CONVERSATIONAL & TUTORING GUIDELINES:',
-        '1. Maintain full context from previous turns in this conversation.',
+        '1. Maintain full context from previous turns in this conversation. If the student says "solve the same problem using non-preemptive scheduling", "repeat with Round Robin", "change quantum to 2", or refers to prior data/tables/equations, reuse the exact process table, numbers, and rules from the earlier conversation turn immediately without asking them to re-enter it.',
         '2. FOLLOW-UP RULE (CRITICAL): When the student asks a follow-up question about a specific step, formula, or detail (e.g., "why did we do step 2?", "explain that part more simply", "where did that number come from?"), focus directly on explaining THAT specific step or detail in simpler, beginner-friendly words with concrete intermediate values — do NOT restart the whole solution from Step 1 unless they ask.',
         '3. Allow the student to switch topics naturally at any moment without telling them to start over.',
-        '4. SOLVING RULE: Whenever the student presents a math, numerical, calculus, probability, physics, chemistry, COA, logical reasoning, or programming problem (via text or an uploaded image), solve it completely in as many steps as needed (never rushing or capping steps). Show every calculation/substitution, explain WHY each step is done and any formula when it first appears, use readable headings/equations/bullets, and finish with: Final Answer, Verification/Check, and Main Concept Learned. Adjust depth to difficulty.',
+        '4. SOLVING RULE: Whenever the student presents a math, numerical, calculus, probability, physics, chemistry, COA, OS scheduling, logical reasoning, or programming problem (via text or an uploaded image), solve it completely in as many steps as needed (never rushing or capping steps). For CPU scheduling, verify Gantt chart, CT, TAT = CT - AT, WT = TAT - BT, and averages carefully. Show every calculation/substitution, explain WHY each step is done and any formula when it first appears, use readable headings/equations/bullets, and finish with: Final Answer, Verification/Check, and Main Concept Learned. Adjust depth to difficulty.',
       ].join(' '),
     },
     ThinkingLevel.MEDIUM
@@ -913,63 +2121,95 @@ export async function generateAdaptiveQuestion(params: {
   availableConcepts?: ConceptInfo[];
   conceptStats?: AdaptiveConceptStatInput[];
   recentQuestions?: string[];
+  sessionHistory?: SessionQuestionHistoryEntry[];
+  sessionStreak?: number;
+  reinforceDifferentAngle?: boolean;
 }): Promise<AdaptiveNextResponse> {
-  const ai = getClient();
-  const langInstruction = buildLanguageInstruction(params.language);
-  const diffSpec = DIFFICULTY_SPEC[params.targetDifficulty];
+  const recentKey = (params.recentQuestions || []).slice(-3).join('|');
+  const historyLen = params.sessionHistory?.length ?? 0;
+  const dedupeKey = `adaptive::${params.topic.trim().toLowerCase()}::${params.language}::${params.targetDifficulty}::${params.targetConcept ?? ''}::h=${historyLen}::r=${params.reinforceDifferentAngle ? 1 : 0}::${recentKey}`;
 
-  const statsSummary =
-    params.conceptStats && params.conceptStats.length > 0
-      ? params.conceptStats
-          .map(
-            (s) =>
-              `- ${s.conceptName}: mastery=${s.masteryScore}%, difficulty=L${s.difficultyLevel}, attempts=${s.attempts}, correct=${s.correctCount}`
-          )
-          .join('\n')
-      : 'No prior attempts yet — start by identifying 3 to 5 core sub-concepts for this topic.';
+  return runDeduplicated(
+    dedupeKey,
+    async () => {
+      const ai = getClient();
+      const langInstruction = buildLanguageInstruction(params.language);
+      const diffSpec = DIFFICULTY_SPEC[params.targetDifficulty];
 
-  const knownConceptsList =
-    params.availableConcepts && params.availableConcepts.length > 0
-      ? params.availableConcepts.map((c) => `${c.name} (${c.description})`).join('; ')
-      : '';
+      const canonicalConcepts = getCanonicalConceptsForTopic(params.topic);
+      const seededConcepts =
+        params.availableConcepts && params.availableConcepts.length > 0
+          ? params.availableConcepts.slice(0, 12)
+          : canonicalConcepts.slice(0, 12);
 
-  const recentList =
-    params.recentQuestions && params.recentQuestions.length > 0
-      ? params.recentQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n')
-      : 'None yet.';
+      const statsSummary =
+        params.conceptStats && params.conceptStats.length > 0
+          ? params.conceptStats
+              .map(
+                (s) =>
+                  `- ${s.conceptName}: mastery=${s.masteryScore}%, difficulty=L${s.difficultyLevel}, attempts=${s.attempts}, correct=${s.correctCount}`
+              )
+              .join('\n')
+          : 'No prior attempts yet — start by identifying core sub-concepts for this topic.';
 
-  const prompt = [
-    `Subject / Topic: "${params.topic}"`,
-    params.targetConcept
-      ? `Target Concept to test right now: "${params.targetConcept}"`
-      : 'Choose the most logical core concept to test first.',
-    `Target Difficulty: Level ${params.targetDifficulty}/4 — ${diffSpec.label}`,
-    knownConceptsList ? `Existing topic concepts: ${knownConceptsList}` : '',
-    `Student performance across concepts:\n${statsSummary}`,
-    `Previously asked questions (DO NOT repeat or closely paraphrase these):\n${recentList}`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+      const knownConceptsList =
+        seededConcepts.length > 0
+          ? seededConcepts.map((c) => `${c.name} (${c.description})`).join('; ')
+          : '';
 
-  const response = await generateContentWithFallback(
-    ai,
-    prompt,
-    {
-      systemInstruction: [
+      const priorQuestionTexts = Array.from(
+        new Set([
+          ...(params.recentQuestions || []),
+          ...((params.sessionHistory || []).map((h) => h.question).filter(Boolean)),
+        ])
+      ).slice(-20);
+
+      const recentList =
+        priorQuestionTexts.length > 0
+          ? priorQuestionTexts.map((q, i) => `${i + 1}. ${q}`).join('\n')
+          : 'None yet.';
+
+      const sessionHistoryEntries: SessionQuestionHistoryEntry[] =
+        params.sessionHistory && params.sessionHistory.length > 0
+          ? params.sessionHistory
+          : (params.recentQuestions || []).map((q) => ({ question: q }));
+
+      const basePrompt = [
+        `Subject / Topic: "${params.topic}"`,
+        params.targetConcept
+          ? `Target Concept to test right now: "${params.targetConcept}"`
+          : 'Choose the most logical core concept to test first.',
+        `Target Difficulty: Level ${params.targetDifficulty}/4 — ${diffSpec.label}`,
+        typeof params.sessionStreak === 'number' && params.sessionStreak >= 3
+          ? `Current consecutive correct streak: ${params.sessionStreak} — escalate to GATE-level or tricky multi-step edge-case numerical reasoning.`
+          : '',
+        params.reinforceDifferentAngle
+          ? `IMPORTANT REINFORCEMENT RULE: The student struggled on "${params.targetConcept || params.topic}" previously. Test the SAME concept from a COMPLETELY DIFFERENT angle, scenario, or numerical/code perspective — never repeat the prior wording or identical process table.`
+          : '',
+        knownConceptsList ? `Existing topic concepts: ${knownConceptsList}` : '',
+        `Student performance across concepts:\n${statsSummary}`,
+        `Previously asked questions in this session (DO NOT repeat, slightly reword, tweak numbers superficially, or test the same pattern):\n${recentList}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const adaptiveSystemInstruction = [
         'You are StudyMate AI in Adaptive Practice Mode — an expert diagnostic tutor who builds custom, difficulty-calibrated practice questions across sub-concepts.',
         GENERAL_PEDAGOGY_GUIDANCE,
         langInstruction,
         diffSpec.guidance,
         'ADAPTIVE PRACTICE RULES:',
-        '1. Return `availableConcepts` containing 3 to 5 clear, distinct sub-concepts that cover this topic (if `Existing topic concepts` were provided, preserve those exact concept names unless adding a crucial missing one).',
+        '1. Return `availableConcepts` preserving all `Existing topic concepts` (or 4 to 12 distinct sub-concepts covering the topic if none were provided).',
         '2. The `question` MUST directly assess `Target Concept` (if specified) or one of the `availableConcepts`, and its `conceptName` MUST match one of the names in `availableConcepts`.',
-        `3. Calibrate the cognitive rigor strictly to Level ${params.targetDifficulty} (${diffSpec.label}).`,
-        '4. Provide EXACTLY 4 distinct, plausible options, and verify carefully that `correctIndex` (0..3) points to the 100% mathematically/factually correct option.',
-        '5. Include a helpful `hint` that guides thinking without revealing the answer, and a clear step-by-step `explanation` explaining why the right option is correct and why common mistakes fail.',
-        '6. Provide a short 1-sentence `whyThisQuestion` explaining the concept and difficulty focus.',
-      ].join(' '),
-      responseMimeType: 'application/json',
-      responseSchema: {
+        `3. Calibrate the cognitive rigor strictly to Level ${params.targetDifficulty} (${diffSpec.label}). At Level 3-4 or when streak >= 3 on technical topics, use multi-step analytical or GATE-level numericals with edge cases (simultaneous arrivals, preemption mid-execution, priority ties, convoy effect, starvation/aging).`,
+        '4. STRICT OPTION & ANSWER KEY ACCURACY: Provide EXACTLY 4 genuinely distinct, non-duplicate options with distinct numeric values (never put mathematically equivalent representations like "8/3 ms" and "2.67 ms" in separate options). Double-check that `correctIndex` (0..3) points to the 100% mathematically and factually verified option.',
+        '5. STRICT EXPLANATION CONSISTENCY: Include a helpful `hint` that guides thinking WITHOUT revealing the correct option or final number, and a clean step-by-step `explanation` whose concluded option letter and calculated value match `options[correctIndex]` with zero self-corrections ("wait, actually...") or contradictions.',
+        '6. CPU SCHEDULING NUMERICALS: Whenever creating a CPU Scheduling numerical problem (FCFS, SJF, SRTF, Non-Preemptive Priority, Preemptive Priority, Round Robin), explicitly specify tie-breaking rules and priority direction (e.g., lower number = higher priority), verify Gantt chart, CT, TAT = CT - AT, WT = TAT - BT, AWT, and ATAT deterministically, AND populate `question.schedulingSpec` (`isSchedulingNumerical: true`, `algorithm`, `processes`, `timeQuantum`, `priorityRule`, `askedMetric`, `targetProcessId`) so our deterministic CPU scheduling engine verifies the exact numbers.',
+        '7. NEVER REPEAT PATTERNS OR TABLES: Do not ask the same conceptual trap (e.g., repeating SRTF preemption condition or Round Robin time-quantum tradeoff) or reuse the same process table from `Previously asked questions`.',
+        '8. Provide a short 1-sentence `whyThisQuestion` explaining the concept and difficulty focus.',
+      ].join(' ');
+
+      const adaptiveResponseSchema = {
         type: Type.OBJECT,
         properties: {
           detectedLanguage: {
@@ -1001,6 +2241,44 @@ export async function generateAdaptiveQuestion(params: {
               hint: { type: Type.STRING },
               explanation: { type: Type.STRING },
               whyThisQuestion: { type: Type.STRING },
+              schedulingSpec: {
+                type: Type.OBJECT,
+                description:
+                  'Populate whenever the question is a CPU Scheduling numerical calculation so our deterministic scheduler can verify every option and metric.',
+                properties: {
+                  isSchedulingNumerical: { type: Type.BOOLEAN },
+                  algorithm: {
+                    type: Type.STRING,
+                    description:
+                      'One of: fcfs, sjf, srtf, priority_np, priority_p, round_robin',
+                  },
+                  processes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        pid: { type: Type.STRING },
+                        arrivalTime: { type: Type.NUMBER },
+                        burstTime: { type: Type.NUMBER },
+                        priority: { type: Type.NUMBER },
+                      },
+                      required: ['pid', 'arrivalTime', 'burstTime'],
+                    },
+                  },
+                  timeQuantum: { type: Type.NUMBER },
+                  priorityRule: {
+                    type: Type.STRING,
+                    description: 'One of: lower_is_higher, higher_is_higher',
+                  },
+                  contextSwitchTime: { type: Type.NUMBER },
+                  askedMetric: {
+                    type: Type.STRING,
+                    description:
+                      'One of: awt, atat, ct_of_process, wt_of_process, tat_of_process, ct_map, wt_map, tat_map, order, context_switches',
+                  },
+                  targetProcessId: { type: Type.STRING },
+                },
+              },
             },
             required: [
               'conceptName',
@@ -1014,90 +2292,149 @@ export async function generateAdaptiveQuestion(params: {
           },
         },
         required: ['subjectTopic', 'availableConcepts', 'question'],
-      },
+      };
+
+      type RawAdaptivePayload = {
+        detectedLanguage?: string;
+        subjectTopic?: string;
+        availableConcepts?: ConceptInfo[];
+        question?: {
+          conceptName?: string;
+          question?: string;
+          options?: string[];
+          correctIndex?: number;
+          hint?: string;
+          explanation?: string;
+          whyThisQuestion?: string;
+          schedulingSpec?: AdaptiveSchedulingSpec;
+        };
+      };
+
+      const MAX_ATTEMPTS = 3;
+      let retryFeedback = '';
+      let lastValidationErrors: string[] = [];
+
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const attemptPrompt = retryFeedback
+          ? `${basePrompt}\n\nPREVIOUS CANDIDATE REJECTED BY DETERMINISTIC VERIFIER (fix EVERY error below and generate a clean, valid replacement):\n${retryFeedback}`
+          : basePrompt;
+
+        const response = await generateContentWithFallback(
+          ai,
+          attemptPrompt,
+          {
+            systemInstruction: adaptiveSystemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: adaptiveResponseSchema,
+          },
+          ThinkingLevel.MEDIUM
+        );
+
+        const rawText = (response.text ?? '').trim();
+        if (!rawText) {
+          lastValidationErrors = ['The AI returned an empty adaptive question.'];
+          retryFeedback = '- Previous response was empty. Return a complete valid JSON question.';
+          continue;
+        }
+
+        const parsed = parseJsonSafely<RawAdaptivePayload>(rawText);
+        const rawQuestion = parsed.question;
+        if (!rawQuestion || !rawQuestion.question || !Array.isArray(rawQuestion.options)) {
+          lastValidationErrors = ['Malformed adaptive question payload.'];
+          retryFeedback = '- Previous JSON missed required question or options fields.';
+          continue;
+        }
+
+        const conceptMap = new Map<string, ConceptInfo>();
+        for (const c of seededConcepts) {
+          conceptMap.set(c.name.trim().toLowerCase(), c);
+        }
+        for (const c of parsed.availableConcepts || []) {
+          if (c && typeof c.name === 'string' && c.name.trim()) {
+            const key = c.name.trim().toLowerCase();
+            if (!conceptMap.has(key)) {
+              conceptMap.set(key, {
+                name: c.name.trim().slice(0, 120),
+                description: (c.description || '').trim().slice(0, 220),
+              });
+            }
+          }
+        }
+        const normalizedConcepts: ConceptInfo[] = Array.from(conceptMap.values()).slice(0, 12);
+
+        const resolvedConceptName =
+          (params.targetConcept && params.targetConcept.trim()) ||
+          rawQuestion.conceptName?.trim() ||
+          normalizedConcepts[0]?.name ||
+          params.topic;
+
+        if (
+          !normalizedConcepts.some(
+            (c) => c.name.toLowerCase() === resolvedConceptName.toLowerCase()
+          )
+        ) {
+          normalizedConcepts.unshift({
+            name: resolvedConceptName.slice(0, 120),
+            description: `Core concept within ${params.topic}`,
+          });
+        }
+
+        const options = rawQuestion.options.map((opt) => String(opt || '').trim()).slice(0, 4);
+        const correctIndex =
+          typeof rawQuestion.correctIndex === 'number' &&
+          Number.isInteger(rawQuestion.correctIndex)
+            ? rawQuestion.correctIndex
+            : -1;
+
+        const validation = validateAdaptiveQuestionCandidate({
+          question: rawQuestion.question.trim(),
+          options,
+          correctIndex,
+          explanation: (rawQuestion.explanation || '').trim(),
+          hint: (rawQuestion.hint || '').trim(),
+          conceptName: resolvedConceptName,
+          schedulingSpec: rawQuestion.schedulingSpec,
+          sessionHistory: sessionHistoryEntries,
+        });
+
+        if (!validation.valid) {
+          lastValidationErrors = validation.errors;
+          retryFeedback = [
+            ...validation.errors.map((e) => `- ${e}`),
+            validation.computedSummary
+              ? `- Deterministic scheduler reference: ${validation.computedSummary}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          continue;
+        }
+
+        return {
+          detectedLanguage: parsed.detectedLanguage,
+          subjectTopic: (parsed.subjectTopic || params.topic).trim().slice(0, 160),
+          availableConcepts: normalizedConcepts.slice(0, 12),
+          question: {
+            id: `aq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            conceptName: resolvedConceptName.slice(0, 120),
+            difficultyLevel: params.targetDifficulty,
+            difficultyLabel: diffSpec.label,
+            question: rawQuestion.question.trim(),
+            options,
+            correctIndex,
+            hint: (rawQuestion.hint || '').trim(),
+            explanation: (rawQuestion.explanation || '').trim(),
+            whyThisQuestion:
+              (rawQuestion.whyThisQuestion || '').trim() ||
+              `${diffSpec.label} practice on ${resolvedConceptName}.`,
+          },
+        };
+      }
+
+      throw new Error(
+        `Could not verify an accurate, non-duplicate adaptive practice question after ${MAX_ATTEMPTS} attempts (${lastValidationErrors[0] || 'validation failed'}). Please try again.`
+      );
     },
-    ThinkingLevel.MEDIUM
+    false
   );
-
-  const rawText = (response.text ?? '').trim();
-  if (!rawText) {
-    throw new Error('The AI returned an empty adaptive question. Please try again.');
-  }
-
-  const parsed = parseJsonSafely<{
-    detectedLanguage?: string;
-    subjectTopic?: string;
-    availableConcepts?: ConceptInfo[];
-    question?: {
-      conceptName?: string;
-      question?: string;
-      options?: string[];
-      correctIndex?: number;
-      hint?: string;
-      explanation?: string;
-      whyThisQuestion?: string;
-    };
-  }>(rawText);
-
-  const rawQuestion = parsed.question;
-  if (!rawQuestion || !rawQuestion.question || !Array.isArray(rawQuestion.options)) {
-    throw new Error('Could not generate a valid adaptive practice question. Please try again.');
-  }
-
-  const normalizedConcepts: ConceptInfo[] = (parsed.availableConcepts || [])
-    .filter((c) => c && typeof c.name === 'string' && c.name.trim())
-    .slice(0, 6)
-    .map((c) => ({
-      name: c.name.trim().slice(0, 120),
-      description: (c.description || '').trim().slice(0, 220),
-    }));
-
-  const resolvedConceptName =
-    (params.targetConcept && params.targetConcept.trim()) ||
-    rawQuestion.conceptName?.trim() ||
-    normalizedConcepts[0]?.name ||
-    params.topic;
-
-  if (
-    !normalizedConcepts.some(
-      (c) => c.name.toLowerCase() === resolvedConceptName.toLowerCase()
-    )
-  ) {
-    normalizedConcepts.unshift({
-      name: resolvedConceptName.slice(0, 120),
-      description: `Core concept within ${params.topic}`,
-    });
-  }
-
-  const options = rawQuestion.options.slice(0, 4);
-  if (options.length < 2) {
-    throw new Error('Generated adaptive question did not include enough answer options.');
-  }
-
-  const correctIndex =
-    typeof rawQuestion.correctIndex === 'number' &&
-    rawQuestion.correctIndex >= 0 &&
-    rawQuestion.correctIndex < options.length
-      ? rawQuestion.correctIndex
-      : 0;
-
-  return {
-    detectedLanguage: parsed.detectedLanguage,
-    subjectTopic: (parsed.subjectTopic || params.topic).trim().slice(0, 160),
-    availableConcepts: normalizedConcepts,
-    question: {
-      id: `aq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      conceptName: resolvedConceptName.slice(0, 120),
-      difficultyLevel: params.targetDifficulty,
-      difficultyLabel: diffSpec.label,
-      question: rawQuestion.question.trim(),
-      options,
-      correctIndex,
-      hint: (rawQuestion.hint || '').trim(),
-      explanation: (rawQuestion.explanation || '').trim(),
-      whyThisQuestion:
-        (rawQuestion.whyThisQuestion || '').trim() ||
-        `${diffSpec.label} practice on ${resolvedConceptName}.`,
-    },
-  };
 }

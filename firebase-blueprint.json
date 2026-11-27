@@ -158,6 +158,16 @@
           "minLength": 0,
           "maxLength": 160
         },
+        "featureKind": {
+          "type": "string",
+          "enum": ["explain", "solve", "notes", "quiz", "practice", "chat"],
+          "description": "Resolved study workflow mode used for this message turn."
+        },
+        "composerMode": {
+          "type": "string",
+          "enum": ["auto", "explain", "solve", "notes", "quiz", "practice", "chat"],
+          "description": "Selected or preserved composer mode recorded for this message turn."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

@@ -1,0 +1,285 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  .katex-display {
+    margin: 0.25rem 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0.15rem 0;
+    text-align: left;
+  }
+
+  .katex-display > .katex {
+    display: inline-block;
+    min-width: min-content;
+  }
+
+  .studymate-code .hljs-comment,
+  .studymate-code .hljs-quote {
+    color: #94a3b8;
+    font-style: italic;
+  }
+
+  .studymate-code .hljs-keyword,
+  .studymate-code .hljs-selector-tag,
+  .studymate-code .hljs-meta .hljs-keyword,
+  .studymate-code .hljs-doctag {
+    color: #c084fc;
+  }
+
+  .studymate-code .hljs-string,
+  .studymate-code .hljs-attr,
+  .studymate-code .hljs-template-tag,
+  .studymate-code .hljs-template-variable,
+  .studymate-code .hljs-addition {
+    color: #6ee7b7;
+  }
+
+  .studymate-code .hljs-number,
+  .studymate-code .hljs-literal,
+  .studymate-code .hljs-variable,
+  .studymate-code .hljs-symbol,
+  .studymate-code .hljs-bullet {
+    color: #fbbf24;
+  }
+
+  .studymate-code .hljs-title,
+  .studymate-code .hljs-title.function_,
+  .studymate-code .hljs-section,
+  .studymate-code .hljs-name {
+    color: #60a5fa;
+  }
+
+  .studymate-code .hljs-type,
+  .studymate-code .hljs-title.class_,
+  .studymate-code .hljs-built_in,
+  .studymate-code .hljs-class .hljs-title {
+    color: #38bdf8;
+  }
+
+  .studymate-code .hljs-params,
+  .studymate-code .hljs-operator,
+  .studymate-code .hljs-punctuation {
+    color: #e2e8f0;
+  }
+
+  .studymate-code .hljs-meta,
+  .studymate-code .hljs-attribute {
+    color: #f472b6;
+  }
+
+  .studymate-code .hljs-deletion {
+    color: #fda4af;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.print-only,
+.print-only-flex {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: auto;
+    margin: 14mm 12mm;
+  }
+
+  :root {
+    color-scheme: light;
+  }
+
+  .no-print,
+  nav,
+  aside,
+  footer,
+  button,
+  [role="button"],
+  [role="dialog"],
+  [role="status"],
+  [role="note"],
+  input,
+  select,
+  textarea {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-only-flex {
+    display: flex !important;
+  }
+
+  html,
+  body,
+  #root,
+  .print-layout-root,
+  .print-layout-body,
+  main {
+    display: block !important;
+    min-height: 0 !important;
+    height: auto !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    position: static !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  body {
+    font-size: 10.5pt;
+    line-height: 1.5;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .smart-notes-print-sheet {
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .smart-notes-print-sheet header {
+    border-bottom: 1.5pt solid #cbd5e1 !important;
+    padding-bottom: 10pt !important;
+    margin-bottom: 14pt !important;
+  }
+
+  .smart-notes-print-sheet h1,
+  .smart-notes-print-sheet h2,
+  .smart-notes-print-sheet h3,
+  .smart-notes-print-sheet h4 {
+    color: #0f172a !important;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .smart-notes-print-sheet p,
+  .smart-notes-print-sheet li,
+  .smart-notes-print-sheet dd {
+    orphans: 3;
+    widows: 3;
+  }
+
+  .smart-notes-print-sheet ul,
+  .smart-notes-print-sheet ol {
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+
+  .smart-notes-print-sheet li {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .smart-notes-print-sheet table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    margin: 10pt 0 !important;
+    page-break-inside: auto;
+  }
+
+  .smart-notes-print-sheet thead {
+    display: table-header-group;
+  }
+
+  .smart-notes-print-sheet tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .smart-notes-print-sheet th,
+  .smart-notes-print-sheet td {
+    border: 1pt solid #cbd5e1 !important;
+    padding: 5pt 7pt !important;
+    text-align: left;
+    vertical-align: top;
+    color: #0f172a !important;
+  }
+
+  .smart-notes-print-sheet th {
+    background: #f1f5f9 !important;
+    font-weight: 600;
+  }
+
+  .smart-notes-print-sheet pre,
+  .smart-notes-print-sheet blockquote {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .smart-notes-section-block {
+    padding-bottom: 14pt !important;
+    margin-bottom: 14pt !important;
+    border-bottom-color: #e2e8f0 !important;
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+
+  .smart-notes-example {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    background: #f5f3ff !important;
+    border-color: #ddd6fe !important;
+  }
+
+  .smart-notes-definitions-grid {
+    display: block !important;
+  }
+
+  .smart-notes-def-card {
+    display: block !important;
+    margin-bottom: 8pt !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    background: #f8fafc !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  .smart-notes-checklist-item {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

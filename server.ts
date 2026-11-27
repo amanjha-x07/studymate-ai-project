@@ -12,26 +12,30 @@ import {
   generateQuiz,
   generateSmartNotes,
   solveQuestion,
+  type SolveHistoryTurn,
 } from './server/gemini.ts';
+import type { SessionQuestionHistoryEntry } from './server/adaptiveValidator.ts';
+import {
+  EXPLAIN_QUIZ_VALIDATION_ERROR,
+  NOTES_VALIDATION_ERROR,
+  normalizeTopicInput,
+  parseLanguageParam,
+  parseLearningModeParam,
+  parseStudyRequestBody,
+  PRACTICE_VALIDATION_ERROR,
+  SOLVE_EMPTY_ERROR,
+  SOLVE_LENGTH_ERROR,
+} from './server/validation.ts';
 import type {
   ChatApiMessage,
   ConceptInfo,
   DifficultyLevel,
-  LanguageCode,
-  LearningModeId,
 } from './src/types/study.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VALID_MODES = new Set<LearningModeId>(['new', 'revision', 'step-by-step', 'adaptive']);
 const MAX_IMAGE_BASE64_LENGTH = 9_000_000; // ~6.7MB binary
-
-function normalizeLanguageParam(raw: unknown): LanguageCode {
-  if (typeof raw !== 'string') return 'auto';
-  const trimmed = raw.trim().slice(0, 64);
-  return trimmed || 'auto';
-}
 
 function parseImagePayload(
   rawImage: unknown
@@ -70,25 +74,29 @@ function parseImagePayload(
   };
 }
 
-function parseStudyBody(req: Request): {
-  topic: string;
-  language: LanguageCode;
-  learningMode: LearningModeId;
-} | null {
-  const body = req.body as Record<string, unknown> | undefined;
-  const topic = typeof body?.topic === 'string' ? body.topic.trim() : '';
-  const language = normalizeLanguageParam(body?.language);
-  const learningMode =
-    typeof body?.learningMode === 'string' ? (body.learningMode as LearningModeId) : 'new';
+function parseStudyBody(req: Request, maxTopicLength: number | null = 1000) {
+  return parseStudyRequestBody(req.body, { maxTopicLength });
+}
 
-  if (!topic || topic.length > 1000) {
-    return null;
-  }
-  if (!VALID_MODES.has(learningMode)) {
-    return null;
-  }
-
-  return { topic, language, learningMode };
+function parseConversationHistory(rawHistory: unknown): SolveHistoryTurn[] {
+  if (!Array.isArray(rawHistory)) return [];
+  return rawHistory
+    .filter(
+      (m): m is Record<string, unknown> =>
+        Boolean(
+          m &&
+            typeof m === 'object' &&
+            ((m as Record<string, unknown>).role === 'user' ||
+              (m as Record<string, unknown>).role === 'assistant') &&
+            typeof (m as Record<string, unknown>).text === 'string' &&
+            String((m as Record<string, unknown>).text).trim().length > 0
+        )
+    )
+    .slice(-8)
+    .map((m) => ({
+      role: m.role as 'user' | 'assistant',
+      text: String(m.text).trim().slice(0, 2000),
+    }));
 }
 
 async function startServer() {
@@ -109,14 +117,21 @@ async function startServer() {
     const parsed = parseStudyBody(req);
     if (!parsed) {
       res.status(400).json({
-        error:
-          'Please enter a valid topic, concept, or question (1–1000 characters) and select a valid language and mode.',
+        error: EXPLAIN_QUIZ_VALIDATION_ERROR,
       });
       return;
     }
 
+    const body = req.body as Record<string, unknown> | undefined;
+    const conversationHistory = parseConversationHistory(body?.conversationHistory);
+
     try {
-      const data = await generateExplanation(parsed.topic, parsed.language, parsed.learningMode);
+      const data = await generateExplanation(
+        parsed.topic,
+        parsed.language,
+        parsed.learningMode,
+        conversationHistory
+      );
       res.json(data);
     } catch (err: unknown) {
       const { status, message } = formatGeminiError(err);
@@ -126,18 +141,22 @@ async function startServer() {
 
   app.post('/api/study/solve', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
-    const topic = typeof body?.topic === 'string' ? body.topic.trim() : '';
-    const language = normalizeLanguageParam(body?.language);
-    const learningMode =
-      typeof body?.learningMode === 'string' ? (body.learningMode as LearningModeId) : 'new';
+    const topic = normalizeTopicInput(body?.topic);
+    const language = parseLanguageParam(body?.language);
+    const learningMode = parseLearningModeParam(body?.learningMode);
 
-    if (!VALID_MODES.has(learningMode)) {
+    if (!learningMode) {
       res.status(400).json({ error: 'Please select a valid learning mode.' });
       return;
     }
 
+    if (!language) {
+      res.status(400).json({ error: 'Please select a valid language.' });
+      return;
+    }
+
     if (topic.length > 2000) {
-      res.status(400).json({ error: 'Question text is too long (maximum 2000 characters).' });
+      res.status(400).json({ error: SOLVE_LENGTH_ERROR });
       return;
     }
 
@@ -149,13 +168,21 @@ async function startServer() {
 
     if (!topic && !parsedImage) {
       res.status(400).json({
-        error: 'Please enter a question to solve or upload a question image (PNG, JPG, JPEG).',
+        error: SOLVE_EMPTY_ERROR,
       });
       return;
     }
 
+    const conversationHistory = parseConversationHistory(body?.conversationHistory);
+
     try {
-      const data = await solveQuestion(topic, parsedImage, language, learningMode);
+      const data = await solveQuestion(
+        topic,
+        parsedImage,
+        language,
+        learningMode,
+        conversationHistory
+      );
       if (!data.isReadable) {
         res.status(422).json({
           error:
@@ -172,17 +199,24 @@ async function startServer() {
   });
 
   app.post('/api/study/notes', async (req: Request, res: Response) => {
-    const parsed = parseStudyBody(req);
+    const parsed = parseStudyBody(req, null);
     if (!parsed) {
       res.status(400).json({
-        error:
-          'Please enter a valid topic, concept, or question (1–1000 characters) and select a valid language and mode.',
+        error: NOTES_VALIDATION_ERROR,
       });
       return;
     }
 
+    const body = req.body as Record<string, unknown> | undefined;
+    const conversationHistory = parseConversationHistory(body?.conversationHistory);
+
     try {
-      const data = await generateSmartNotes(parsed.topic, parsed.language, parsed.learningMode);
+      const data = await generateSmartNotes(
+        parsed.topic,
+        parsed.language,
+        parsed.learningMode,
+        conversationHistory
+      );
       res.json(data);
     } catch (err: unknown) {
       const { status, message } = formatGeminiError(err);
@@ -194,14 +228,21 @@ async function startServer() {
     const parsed = parseStudyBody(req);
     if (!parsed) {
       res.status(400).json({
-        error:
-          'Please enter a valid topic, concept, or question (1–1000 characters) and select a valid language and mode.',
+        error: EXPLAIN_QUIZ_VALIDATION_ERROR,
       });
       return;
     }
 
+    const body = req.body as Record<string, unknown> | undefined;
+    const conversationHistory = parseConversationHistory(body?.conversationHistory);
+
     try {
-      const data = await generateQuiz(parsed.topic, parsed.language, parsed.learningMode);
+      const data = await generateQuiz(
+        parsed.topic,
+        parsed.language,
+        parsed.learningMode,
+        conversationHistory
+      );
       res.json(data);
     } catch (err: unknown) {
       const { status, message } = formatGeminiError(err);
@@ -211,8 +252,8 @@ async function startServer() {
 
   app.post('/api/study/adaptive-next', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
-    const topic = typeof body?.topic === 'string' ? body.topic.trim() : '';
-    const language = normalizeLanguageParam(body?.language);
+    const topic = normalizeTopicInput(body?.topic);
+    const language = parseLanguageParam(body?.language);
     const rawDiff = Number(body?.targetDifficulty ?? 2);
     const targetDifficulty: DifficultyLevel =
       rawDiff <= 1 ? 1 : rawDiff === 2 ? 2 : rawDiff === 3 ? 3 : 4;
@@ -221,9 +262,9 @@ async function startServer() {
         ? body.targetConcept.trim().slice(0, 120)
         : undefined;
 
-    if (!topic || topic.length > 1000) {
+    if (!topic || topic.length > 1000 || !language) {
       res.status(400).json({
-        error: 'Please enter a valid topic or subject (1–1000 characters) to start Adaptive Practice.',
+        error: PRACTICE_VALIDATION_ERROR,
       });
       return;
     }
@@ -234,7 +275,7 @@ async function startServer() {
             (c): c is Record<string, unknown> =>
               Boolean(c && typeof c === 'object' && typeof (c as Record<string, unknown>).name === 'string')
           )
-          .slice(0, 8)
+          .slice(0, 12)
           .map((c) => ({
             name: String(c.name).trim().slice(0, 120),
             description: typeof c.description === 'string' ? c.description.trim().slice(0, 220) : '',
@@ -260,9 +301,34 @@ async function startServer() {
     const recentQuestions = Array.isArray(body?.recentQuestions)
       ? body.recentQuestions
           .filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
-          .slice(-6)
-          .map((q) => q.trim().slice(0, 300))
+          .slice(-20)
+          .map((q) => q.trim().slice(0, 1000))
       : [];
+
+    const sessionHistory: SessionQuestionHistoryEntry[] = Array.isArray(body?.sessionHistory)
+      ? body.sessionHistory
+          .filter(
+            (h): h is Record<string, unknown> =>
+              Boolean(h && typeof h === 'object' && typeof (h as Record<string, unknown>).question === 'string')
+          )
+          .slice(-20)
+          .map((h) => ({
+            question: String(h.question).trim().slice(0, 1000),
+            conceptName:
+              typeof h.conceptName === 'string' ? h.conceptName.trim().slice(0, 120) : undefined,
+            difficultyLevel:
+              typeof h.difficultyLevel === 'number' && Number.isFinite(h.difficultyLevel)
+                ? Math.max(1, Math.min(4, Math.round(h.difficultyLevel)))
+                : undefined,
+            wasCorrect: typeof h.wasCorrect === 'boolean' ? h.wasCorrect : undefined,
+          }))
+      : [];
+
+    const sessionStreak =
+      typeof body?.sessionStreak === 'number' && Number.isFinite(body.sessionStreak)
+        ? Math.max(0, Math.round(body.sessionStreak))
+        : 0;
+    const reinforceDifferentAngle = body?.reinforceDifferentAngle === true;
 
     try {
       const data = await generateAdaptiveQuestion({
@@ -273,6 +339,9 @@ async function startServer() {
         availableConcepts,
         conceptStats,
         recentQuestions,
+        sessionHistory,
+        sessionStreak,
+        reinforceDifferentAngle,
       });
       res.json(data);
     } catch (err: unknown) {
@@ -283,12 +352,16 @@ async function startServer() {
 
   app.post('/api/study/chat', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
-    const language = normalizeLanguageParam(body?.language);
-    const learningMode =
-      typeof body?.learningMode === 'string' ? (body.learningMode as LearningModeId) : 'new';
+    const language = parseLanguageParam(body?.language);
+    const learningMode = parseLearningModeParam(body?.learningMode);
 
-    if (!VALID_MODES.has(learningMode)) {
+    if (!learningMode) {
       res.status(400).json({ error: 'Please select a valid learning mode.' });
+      return;
+    }
+
+    if (!language) {
+      res.status(400).json({ error: 'Please select a valid language.' });
       return;
     }
 
