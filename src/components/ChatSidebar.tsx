@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
-import type { SavedChatSession } from '../types/study';
+import type { DailyQuotaSummary, SavedChatSession } from '../types/study';
 import { formatUserFacingError } from '../utils/networkError';
 
 interface ChatSidebarProps {
@@ -25,6 +25,7 @@ interface ChatSidebarProps {
   activeChatId: string | null;
   chatsLoading: boolean;
   inPracticeView: boolean;
+  quotaSummary?: DailyQuotaSummary | null;
   onNewChat: () => void;
   onSelectChat: (chatId: string) => void;
   onRenameChat: (chatId: string, newTitle: string) => Promise<void>;
@@ -79,6 +80,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   activeChatId,
   chatsLoading,
   inPracticeView,
+  quotaSummary,
   onNewChat,
   onSelectChat,
   onRenameChat,
@@ -356,18 +358,60 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             )}
           </div>
         ) : (
-          <div className="mt-2 rounded-2xl border border-slate-200/80 bg-white p-3.5">
-            <p className="text-xs font-semibold text-slate-800">Guest Session</p>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              Sign in with Google to save your chats and continue them across devices.
-            </p>
+          <div className="mt-2 space-y-3 rounded-2xl border border-slate-200/80 bg-white p-3.5">
+            <div>
+              <p className="text-xs font-semibold text-slate-800">Guest Session</p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                Sign in with Google to save chats, unlock photo solving, and raise daily limits.
+              </p>
+            </div>
+            {quotaSummary && quotaSummary.tier === 'guest' && (
+              <div className="grid grid-cols-2 gap-1.5 border-t border-slate-100 pt-2.5 text-[11px]">
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
+                  <span>Explain</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {quotaSummary.remaining.explain}/{quotaSummary.limits.explain}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
+                  <span>Solve</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {quotaSummary.remaining.solve}/{quotaSummary.limits.solve}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
+                  <span>Notes</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {quotaSummary.remaining.notes}/{quotaSummary.limits.notes}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
+                  <span>Quiz</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {quotaSummary.remaining.quiz}/{quotaSummary.limits.quiz}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
+                  <span>Practice</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {quotaSummary.remaining.practice}/{quotaSummary.limits.practice}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
+                  <span>Chat</span>
+                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                    {quotaSummary.remaining.chat}/{quotaSummary.limits.chat}
+                  </span>
+                </div>
+              </div>
+            )}
             <button
               type="button"
               onClick={() => onOpenAuth('signin')}
-              className="mt-3 flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700"
+              className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700"
             >
               <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Sign In</span>
+              <span>Sign In with Google</span>
             </button>
           </div>
         )}

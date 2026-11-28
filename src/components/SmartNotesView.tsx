@@ -517,8 +517,10 @@ export const SmartNotesView: React.FC<SmartNotesViewProps> = ({
         url: nextUrl,
         filename: result.filename,
       });
-    } catch (err) {
-      console.error('Failed to generate study notes PDF:', err);
+    } catch (err: unknown) {
+      console.error('Failed to generate study notes PDF:', {
+        name: err instanceof Error ? err.name : 'Error',
+      });
       setPdfStatus({
         type: 'error',
         message: 'Could not generate the PDF file. Please try again.',

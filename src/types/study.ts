@@ -108,6 +108,20 @@ export type StudyFeature = 'explain' | 'solve' | 'notes' | 'quiz' | 'practice' |
 
 export type ComposerMode = 'auto' | StudyFeature;
 
+export type QuotaTier = 'guest' | 'google';
+
+export type FeatureUsageCounts = Record<StudyFeature, number>;
+
+export interface DailyQuotaSummary {
+  tier: QuotaTier;
+  dateKey: string;
+  resetAtUtc: string;
+  imageSolvingAllowed: boolean;
+  limits: FeatureUsageCounts;
+  used: FeatureUsageCounts;
+  remaining: FeatureUsageCounts;
+}
+
 export interface ImageAttachment {
   mimeType: 'image/png' | 'image/jpeg';
   data: string;
@@ -142,6 +156,7 @@ export interface ExplainResponse {
   steps: ExplainStep[];
   keyTakeaways: string[];
   glossary?: GlossaryItem[];
+  quota?: DailyQuotaSummary;
 }
 
 export interface SolveStep {
@@ -169,6 +184,7 @@ export interface SolveResponse {
   verificationStatus?: 'verified' | 'unverified' | 'failed';
   verificationDetails?: string;
   verifiedComputedResult?: string;
+  quota?: DailyQuotaSummary;
 }
 
 export interface NoteSection {
@@ -190,6 +206,7 @@ export interface SmartNotesResponse {
   sections: NoteSection[];
   keyDefinitions: KeyDefinition[];
   quickReviewChecklist: string[];
+  quota?: DailyQuotaSummary;
 }
 
 export interface QuizQuestion {
@@ -204,6 +221,7 @@ export interface QuizResponse {
   detectedLanguage?: string;
   topicTitle: string;
   questions: QuizQuestion[];
+  quota?: DailyQuotaSummary;
 }
 
 export interface ChatMessage {
@@ -292,4 +310,5 @@ export interface AdaptiveNextResponse {
   subjectTopic: string;
   availableConcepts: ConceptInfo[];
   question: AdaptiveQuestionItem;
+  quota?: DailyQuotaSummary;
 }

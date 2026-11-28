@@ -51,14 +51,23 @@ const LEARNING_MODE_GUIDANCE: Record<LearningModeId, string> = {
     'Adaptive Practice Mode: Emphasize diagnostic clarity, break the topic into distinct sub-concepts, reinforce foundational prerequisites where gaps appear, and calibrate rigor smoothly from basic intuition to mastery challenges.',
 };
 
+class UserSafeStudyError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 500) {
+    super(message);
+    this.name = 'UserSafeStudyError';
+    this.statusCode = statusCode;
+  }
+}
+
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    const error = new Error(
-      'Gemini API key is not configured. Please add GEMINI_API_KEY in the Settings > Secrets panel.'
+    throw new UserSafeStudyError(
+      'The AI service is temporarily unavailable. Please try again later.',
+      503
     );
-    (error as Error & { statusCode?: number }).statusCode = 500;
-    throw error;
   }
 
   return new GoogleGenAI({
@@ -222,61 +231,52 @@ async function runDeduplicated<T>(
 }
 
 export function formatGeminiError(err: unknown): { status: number; message: string } {
-  if (err && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number') {
+  if (err instanceof UserSafeStudyError) {
     return {
       status: err.statusCode,
-      message: err instanceof Error ? err.message : 'Server configuration error.',
+      message: err.message,
     };
   }
 
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  console.error('[StudyMate AI Gemini Error]', rawMessage);
-
-  let parsedDetail = rawMessage;
-  try {
-    const jsonMatch = rawMessage.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]) as { error?: { message?: string } };
-      if (parsed?.error?.message) {
-        parsedDetail = parsed.error.message;
-      }
-    }
-  } catch {
-    // Keep rawMessage
-  }
+  const rawMessage = err instanceof Error ? err.message : '';
 
   if (
     rawMessage.includes('API_KEY_INVALID') ||
     rawMessage.includes('PERMISSION_DENIED') ||
     rawMessage.includes('403')
   ) {
+    console.error('[StudyMate AI Gemini Error]', { category: 'provider_auth', status: 503 });
     return {
-      status: 403,
-      message:
-        'Your Gemini API key could not be verified. Please check your key in the Settings > Secrets panel.',
+      status: 503,
+      message: 'The AI service is temporarily unavailable. Please try again later.',
     };
   }
 
   if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
     const rateInfo = parseRateLimitDetails(err);
+    console.error('[StudyMate AI Gemini Error]', {
+      category: 'rate_limit',
+      status: 429,
+      dailyOrDisabled: rateInfo.isDailyOrDisabledQuota,
+    });
     if (!rateInfo.isDailyOrDisabledQuota && rateInfo.retryDelayMs) {
       const waitSec = Math.max(1, Math.ceil(rateInfo.retryDelayMs / 1000));
       return {
         status: 429,
-        message: `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`,
+        message: `AI rate limit reached. Please wait about ${waitSec} seconds and try again.`,
       };
     }
     return {
       status: 429,
-      message:
-        'AI request quota has been reached for now. Please wait a moment and try again, or select a billing-enabled Gemini API key in Settings > Secrets.',
+      message: 'AI request quota has been reached for now. Please wait a moment and try again.',
     };
   }
 
   if (rawMessage.includes('NOT_FOUND') || rawMessage.includes('404')) {
+    console.error('[StudyMate AI Gemini Error]', { category: 'model_not_found', status: 502 });
     return {
-      status: 404,
-      message: 'The selected AI model could not be reached. Please try again shortly.',
+      status: 502,
+      message: 'The AI service could not be reached. Please try again shortly.',
     };
   }
 
@@ -285,6 +285,7 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     rawMessage.includes('503') ||
     rawMessage.toLowerCase().includes('high demand')
   ) {
+    console.error('[StudyMate AI Gemini Error]', { category: 'unavailable', status: 503 });
     return {
       status: 503,
       message:
@@ -296,6 +297,7 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     err instanceof SyntaxError ||
     /unterminated string|unexpected token|unexpected end of json|json\.parse/i.test(rawMessage)
   ) {
+    console.error('[StudyMate AI Gemini Error]', { category: 'invalid_json_response', status: 502 });
     return {
       status: 502,
       message: 'The AI returned an incomplete response. Please try again.',
@@ -303,15 +305,21 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
   }
 
   if (/timed out|timeout/i.test(rawMessage)) {
+    console.error('[StudyMate AI Gemini Error]', { category: 'timeout', status: 504 });
     return {
       status: 504,
       message: 'The AI request took too long. Please try again.',
     };
   }
 
+  console.error('[StudyMate AI Gemini Error]', {
+    category: 'upstream_failure',
+    status: 500,
+    errorName: err instanceof Error ? err.name : 'UnknownError',
+  });
   return {
     status: 500,
-    message: parsedDetail || 'Unable to generate study content right now. Please try again.',
+    message: 'Unable to generate study content right now. Please try again.',
   };
 }
 
@@ -447,13 +455,12 @@ async function generateContentWithFallback(
     const waitSec = Math.max(1, Math.ceil((targetExpiryMs - now) / 1000));
     const isRateLimit = primaryCooldown.isRateLimit && fallbackCooldown.isRateLimit;
 
-    const cooldownErr = new Error(
+    throw new UserSafeStudyError(
       isRateLimit
         ? `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`
-        : 'The AI service is temporarily busy. Please try again in a few seconds.'
+        : 'The AI service is temporarily busy. Please try again in a few seconds.',
+      isRateLimit ? 429 : 503
     );
-    (cooldownErr as Error & { statusCode?: number }).statusCode = isRateLimit ? 429 : 503;
-    throw cooldownErr;
   }
 
   // If primary is cooled down and fallback is available, route directly to fallback first
@@ -638,13 +645,12 @@ async function generateQuizStreamWithFallback(
     const waitSec = Math.max(1, Math.ceil((targetExpiryMs - now) / 1000));
     const isRateLimit = primaryCooldown.isRateLimit && fallbackCooldown.isRateLimit;
 
-    const cooldownErr = new Error(
+    throw new UserSafeStudyError(
       isRateLimit
         ? `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`
-        : 'The AI service is temporarily busy. Please try again in a few seconds.'
+        : 'The AI service is temporarily busy. Please try again in a few seconds.',
+      isRateLimit ? 429 : 503
     );
-    (cooldownErr as Error & { statusCode?: number }).statusCode = isRateLimit ? 429 : 503;
-    throw cooldownErr;
   }
 
   if (primaryInCooldown && !fallbackInCooldown) {
@@ -838,7 +844,7 @@ export async function generateExplanation(
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
-        throw new Error('The AI returned an empty explanation. Please try again.');
+        throw new UserSafeStudyError('The AI returned an empty explanation. Please try again.', 502);
       }
 
       const parsed = parseJsonSafely<ExplainResponse>(rawText);
@@ -1333,7 +1339,7 @@ export async function solveQuestion(
 
   const rawText = (response.text ?? '').trim();
   if (!rawText) {
-    throw new Error('The AI returned an empty solution. Please try again.');
+    throw new UserSafeStudyError('The AI returned an empty solution. Please try again.', 502);
   }
 
   let parsed = parseJsonSafely<RawSolvePayload>(rawText);
@@ -1581,7 +1587,7 @@ export async function generateSmartNotes(
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
-        throw new Error('The AI returned empty notes. Please try again.');
+        throw new UserSafeStudyError('The AI returned empty notes. Please try again.', 502);
       }
 
       const parsed = parseJsonSafely<SmartNotesResponse>(rawText);
@@ -2005,12 +2011,14 @@ export async function generateQuiz(
 
   if (acceptedQuestions.length < TARGET_COUNT) {
     if (sawParseOrTruncationFailure && acceptedQuestions.length === 0) {
-      throw new Error(
-        'Could not generate a complete quiz because the AI response was incomplete. Please try again.'
+      throw new UserSafeStudyError(
+        'Could not generate a complete quiz because the AI response was incomplete. Please try again.',
+        502
       );
     }
-    throw new Error(
-      `Could not verify a mathematically accurate ${TARGET_COUNT}-question quiz (${acceptedQuestions.length}/${TARGET_COUNT} verified). Please try again.`
+    throw new UserSafeStudyError(
+      `Could not verify a mathematically accurate ${TARGET_COUNT}-question quiz (${acceptedQuestions.length}/${TARGET_COUNT} verified). Please try again.`,
+      502
     );
   }
 
@@ -2431,8 +2439,9 @@ export async function generateAdaptiveQuestion(params: {
         };
       }
 
-      throw new Error(
-        `Could not verify an accurate, non-duplicate adaptive practice question after ${MAX_ATTEMPTS} attempts (${lastValidationErrors[0] || 'validation failed'}). Please try again.`
+      throw new UserSafeStudyError(
+        'Could not verify an accurate, non-duplicate adaptive practice question. Please try again.',
+        502
       );
     },
     false

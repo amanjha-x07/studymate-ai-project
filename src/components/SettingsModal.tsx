@@ -12,6 +12,7 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import {
   LEARNING_MODES,
   SUPPORTED_LANGUAGES,
+  type DailyQuotaSummary,
   type LanguageCode,
   type LearningModeId,
 } from '../types/study';
@@ -21,6 +22,8 @@ interface SettingsModalProps {
   language: LanguageCode;
   learningMode: LearningModeId;
   user: FirebaseUser | null;
+  isGoogleUser: boolean;
+  quotaSummary?: DailyQuotaSummary | null;
   onLanguageChange: (language: LanguageCode) => void;
   onLearningModeChange: (mode: LearningModeId) => void;
   onOpenAuth: (mode: 'signin' | 'signup') => void;
@@ -33,6 +36,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   language,
   learningMode,
   user,
+  isGoogleUser,
+  quotaSummary,
   onLanguageChange,
   onLearningModeChange,
   onOpenAuth,
@@ -52,6 +57,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const displayName =
     user?.displayName?.trim() || user?.email?.split('@')[0] || 'Signed-in Student';
+
+  const quotaRows: Array<{ label: string; remaining: number; limit: number }> = quotaSummary
+    ? [
+        { label: 'Explain', remaining: quotaSummary.remaining.explain, limit: quotaSummary.limits.explain },
+        { label: 'Solve', remaining: quotaSummary.remaining.solve, limit: quotaSummary.limits.solve },
+        { label: 'Smart Notes', remaining: quotaSummary.remaining.notes, limit: quotaSummary.limits.notes },
+        { label: 'Quiz', remaining: quotaSummary.remaining.quiz, limit: quotaSummary.limits.quiz },
+        { label: 'Adaptive Practice', remaining: quotaSummary.remaining.practice, limit: quotaSummary.limits.practice },
+        { label: 'Chat', remaining: quotaSummary.remaining.chat, limit: quotaSummary.limits.chat },
+      ]
+    : [];
 
   return (
     <div
@@ -144,9 +160,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </select>
           </section>
 
+          {/* Daily Usage Limits */}
+          {quotaSummary && (
+            <section className="space-y-2 border-t border-slate-100 pt-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-800">
+                  Today&apos;s Remaining Limits ({quotaSummary.tier === 'google' ? 'Google' : 'Guest'})
+                </span>
+                <span className="text-slate-400">Resets 00:00 UTC</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-3">
+                {quotaRows.map((row) => (
+                  <div
+                    key={row.label}
+                    className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-1.5"
+                  >
+                    <span className="truncate text-slate-600">{row.label}</span>
+                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {row.remaining}/{row.limit}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* Account */}
           <section className="border-t border-slate-100 pt-4">
-            {user ? (
+            {isGoogleUser && user ? (
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold text-slate-900">{displayName}</p>
@@ -169,7 +210,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ) : (
               <div className="flex items-center justify-between gap-3">
                 <p className="text-xs text-slate-600">
-                  Sign in to save your chat history and concept mastery across devices.
+                  Guest Mode is active. Sign in with Google to save chats, upload problem photos, and increase daily limits.
                 </p>
                 <button
                   type="button"

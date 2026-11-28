@@ -22,8 +22,8 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
-  override componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('Application ErrorBoundary caught:', error, info.componentStack);
+  override componentDidCatch(error: Error): void {
+    console.error('Application ErrorBoundary caught an error:', { name: error?.name || 'Error' });
   }
 
   override render() {

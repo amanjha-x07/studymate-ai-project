@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type {
   ComposerMode,
+  DailyQuotaSummary,
   ImageAttachment,
   LanguageOption,
   LearningModeId,
@@ -35,10 +36,13 @@ interface BottomComposerProps {
   onModeOverrideChange: (mode: ComposerMode) => void;
   learningMode: LearningModeId;
   isBusy: boolean;
+  canUploadImage?: boolean;
+  quotaSummary?: DailyQuotaSummary | null;
   hasConversationHistory: boolean;
   languageInfo: LanguageOption;
   validationError?: string | null;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
+  onRequireSignInForImage?: () => void;
   onSend: (text: string, image?: ImageAttachment) => void;
 }
 
@@ -101,10 +105,13 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
   onModeOverrideChange,
   learningMode,
   isBusy,
+  canUploadImage = true,
+  quotaSummary,
   hasConversationHistory,
   languageInfo,
   validationError,
   inputRef,
+  onRequireSignInForImage,
   onSend,
 }) => {
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -148,6 +155,12 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    if (!canUploadImage) {
+      setUploadError('Image solving requires Google Sign-In. Sign in with Google to upload photos.');
+      onRequireSignInForImage?.();
+      return;
+    }
 
     setUploadError(null);
     try {
@@ -201,11 +214,15 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
             : hasConversationHistory
               ? 'Ask a follow-up or a new question...'
               : languageInfo.code !== 'auto'
-                ? `Ask anything in ${languageInfo.name}, or upload a problem photo...`
-                : 'Ask anything, paste a problem, or upload a photo...';
+                ? canUploadImage
+                  ? `Ask anything in ${languageInfo.name}, or upload a problem photo...`
+                  : `Ask anything in ${languageInfo.name}...`
+                : canUploadImage
+                  ? 'Ask anything, paste a problem, or upload a photo...'
+                  : 'Ask anything or paste a problem (Sign in with Google for photo solving)...';
 
   const normalizedInput = normalizeTopicInput(inputText);
-  const canSend = !isBusy && (normalizedInput.length > 0 || Boolean(attachedImage));
+  const canSend = !isBusy && (normalizedInput.length > 0 || (canUploadImage && Boolean(attachedImage)));
   const is1000CharMode =
     modeOverride === 'explain' || modeOverride === 'quiz' || modeOverride === 'practice';
   const effective1000Count = is1000CharMode
@@ -219,6 +236,7 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
         <input
           ref={fileInputRef}
           type="file"
+          disabled={!canUploadImage || isBusy}
           accept="image/png,image/jpeg,image/jpg,.png,.jpg,.jpeg"
           onChange={handleFileChange}
           className="sr-only"
@@ -297,11 +315,33 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
               {/* Image Upload */}
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  if (!canUploadImage) {
+                    setUploadError(
+                      'Image solving requires Google Sign-In. Sign in with Google to upload photos.'
+                    );
+                    onRequireSignInForImage?.();
+                    return;
+                  }
+                  fileInputRef.current?.click();
+                }}
                 disabled={isBusy}
-                title="Upload question photo (PNG, JPG, JPEG)"
-                aria-label="Upload question photo"
-                className="flex h-10 w-10 items-center justify-center rounded-full text-slate-600 transition-colors hover:bg-slate-100 hover:text-blue-700 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                aria-disabled={!canUploadImage || isBusy}
+                title={
+                  canUploadImage
+                    ? 'Upload question photo (PNG, JPG, JPEG)'
+                    : 'Photo solving requires Google Sign-In'
+                }
+                aria-label={
+                  canUploadImage
+                    ? 'Upload question photo'
+                    : 'Upload question photo (requires Google Sign-In)'
+                }
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                  canUploadImage
+                    ? 'text-slate-600 hover:bg-slate-100 hover:text-blue-700 disabled:opacity-50'
+                    : 'text-slate-300 hover:bg-slate-100 hover:text-slate-500'
+                }`}
               >
                 <ImagePlus className="h-5 w-5" aria-hidden="true" />
               </button>
@@ -417,6 +457,12 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
             </button>
           </div>
         </div>
+
+        {quotaSummary && quotaSummary.tier === 'guest' && (
+          <p className="mt-1.5 px-2 text-center text-[11px] text-slate-400">
+            Guest free daily left: Explain {quotaSummary.remaining.explain}/{quotaSummary.limits.explain} · Solve {quotaSummary.remaining.solve}/{quotaSummary.limits.solve} · Notes {quotaSummary.remaining.notes}/{quotaSummary.limits.notes} · Quiz {quotaSummary.remaining.quiz}/{quotaSummary.limits.quiz} · Practice {quotaSummary.remaining.practice}/{quotaSummary.limits.practice} · Chat {quotaSummary.remaining.chat}/{quotaSummary.limits.chat}
+          </p>
+        )}
       </form>
 
       {attachedImage && (

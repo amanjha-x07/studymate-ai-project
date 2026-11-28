@@ -3,7 +3,7 @@ import {
   buildSmartNotesPrompt,
   buildSmartNotesSystemInstruction,
 } from './gemini.ts';
-import { parseStudyRequestBody } from './validation.ts';
+import { parseStudyRequestBody, STUDY_LIMITS } from './validation.ts';
 import { parseRichContentBlocks } from '../src/utils/smartNotesPdf.ts';
 import { extractCleanTopic } from '../src/utils/intentRouter.ts';
 
@@ -36,13 +36,26 @@ const tests: TestCase[] = [
           language: 'en',
           learningMode: 'revision',
         },
-        { maxTopicLength: null }
+        { maxTopicLength: STUDY_LIMITS.maxNotesTopicLength }
       );
 
       assert.ok(parsed, 'Long Smart Notes prompt must be accepted');
       assert.equal(parsed.topic, longPrompt.trim(), 'Prompt must not be truncated');
       assert.equal(parsed.language, 'en');
       assert.equal(parsed.learningMode, 'revision');
+
+      // Over 8000-char Smart Notes limit must be rejected cleanly
+      assert.equal(
+        parseStudyRequestBody(
+          {
+            topic: 'x'.repeat(STUDY_LIMITS.maxNotesTopicLength + 1),
+            language: 'en',
+            learningMode: 'revision',
+          },
+          { maxTopicLength: STUDY_LIMITS.maxNotesTopicLength }
+        ),
+        null
+      );
 
       // Ensure extractCleanTopic also preserves full long prompt without truncation
       const prefixed = `Create smart notes on ${longPrompt}`;
@@ -54,21 +67,30 @@ const tests: TestCase[] = [
     name: 'Smart Notes validation preserves empty-input, language, and mode checks while other defaults remain intact',
     run: () => {
       assert.equal(
-        parseStudyRequestBody({ topic: '   ', language: 'en', learningMode: 'new' }, { maxTopicLength: null }),
+        parseStudyRequestBody(
+          { topic: '   ', language: 'en', learningMode: 'new' },
+          { maxTopicLength: STUDY_LIMITS.maxNotesTopicLength }
+        ),
         null
       );
       assert.equal(
-        parseStudyRequestBody({ topic: '', language: 'en', learningMode: 'new' }, { maxTopicLength: null }),
+        parseStudyRequestBody(
+          { topic: '', language: 'en', learningMode: 'new' },
+          { maxTopicLength: STUDY_LIMITS.maxNotesTopicLength }
+        ),
         null
       );
       assert.equal(
-        parseStudyRequestBody({ topic: 'Operating Systems', language: 'en', learningMode: 'invalid-mode' }, { maxTopicLength: null }),
+        parseStudyRequestBody(
+          { topic: 'Operating Systems', language: 'en', learningMode: 'invalid-mode' },
+          { maxTopicLength: STUDY_LIMITS.maxNotesTopicLength }
+        ),
         null
       );
 
       const defaultLang = parseStudyRequestBody(
         { topic: 'Operating Systems', language: '', learningMode: 'step-by-step' },
-        { maxTopicLength: null }
+        { maxTopicLength: STUDY_LIMITS.maxNotesTopicLength }
       );
       assert.ok(defaultLang);
       assert.equal(defaultLang.language, 'auto');

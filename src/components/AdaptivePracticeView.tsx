@@ -34,10 +34,16 @@ import type {
   AdaptiveQuestionItem,
   ConceptInfo,
   ConceptPerformance,
+  DailyQuotaSummary,
   DifficultyLevel,
   LanguageCode,
 } from '../types/study';
-import { formatUserFacingError, postApiJson } from '../utils/networkError';
+import {
+  formatUserFacingError,
+  isAuthRequiredError,
+  isQuotaLimitError,
+  postApiJson,
+} from '../utils/networkError';
 import { MasteryRadarChart, type RadarAxisItem } from './MasteryRadarChart';
 
 interface AdaptivePracticeViewProps {
@@ -45,6 +51,8 @@ interface AdaptivePracticeViewProps {
   language: LanguageCode;
   masteryRecords: ConceptPerformance[];
   isSignedIn: boolean;
+  canCallApi?: boolean;
+  onQuotaUpdated?: (quota: DailyQuotaSummary) => void;
   onSaveConceptRecord: (record: ConceptPerformance) => Promise<void>;
   onClearTopicMastery: (subjectTopic: string) => Promise<void>;
   onExplainConcept: (conceptTopic: string) => void;
@@ -59,6 +67,8 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
   language,
   masteryRecords,
   isSignedIn,
+  canCallApi = true,
+  onQuotaUpdated,
   onSaveConceptRecord,
   onClearTopicMastery,
   onExplainConcept,
@@ -103,6 +113,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
   const consecutiveSameRef = useRef<number>(0);
   const activeFetchTopicRef = useRef<string>('');
   const isFetchingRef = useRef<boolean>(false);
+  const wasAuthBlockedRef = useRef<boolean>(false);
 
   const topicRecords = useMemo(() => {
     const normCurrent = topic.trim().toLowerCase();
@@ -315,10 +326,15 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
           throw new Error('Failed to load adaptive question. Please try again.');
         }
 
+        if (payload.quota) {
+          onQuotaUpdated?.(payload.quota);
+        }
+
         if (activeFetchTopicRef.current !== targetTopic) {
           return;
         }
 
+        wasAuthBlockedRef.current = false;
         setResolvedTopic(payload.subjectTopic || targetTopic);
         setDetectedLanguage(payload.detectedLanguage);
         setAvailableConcepts(payload.availableConcepts || []);
@@ -352,6 +368,10 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
           return [...prev, nextName];
         });
       } catch (err: unknown) {
+        if (isQuotaLimitError(err) && err.quota) {
+          onQuotaUpdated?.(err.quota);
+        }
+        wasAuthBlockedRef.current = isAuthRequiredError(err);
         setError(
           formatUserFacingError(
             err,
@@ -374,6 +394,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
       pinnedConcept,
       resolvedTopic,
       language,
+      onQuotaUpdated,
     ]
   );
 
@@ -418,19 +439,30 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     lastIncorrectRef.current = false;
     consecutiveSameRef.current = 0;
 
-    void fetchNextQuestion({
-      overrideTopic: cleaned,
-      overrideConcepts: seededConcepts,
-      overrideRecords: masteryRecords,
-      overrideRecent: [],
-      overrideHistory: [],
-      overrideTestedConcepts: [],
-      overrideStreak: 0,
-      overridePinned: undefined,
-    });
+    if (canCallApi) {
+      void fetchNextQuestion({
+        overrideTopic: cleaned,
+        overrideConcepts: seededConcepts,
+        overrideRecords: masteryRecords,
+        overrideRecent: [],
+        overrideHistory: [],
+        overrideTestedConcepts: [],
+        overrideStreak: 0,
+        overridePinned: undefined,
+      });
+    } else {
+      wasAuthBlockedRef.current = true;
+    }
     // Only trigger fresh session initialization when topic changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [topic]);
+
+  useEffect(() => {
+    if (canCallApi && wasAuthBlockedRef.current && !currentQuestion && !loadingQuestion) {
+      wasAuthBlockedRef.current = false;
+      void fetchNextQuestion();
+    }
+  }, [canCallApi, currentQuestion, loadingQuestion, fetchNextQuestion]);
 
   const handleCheckAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -703,14 +735,25 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                     Could not load next adaptive question
                   </h2>
                   <p className="text-sm leading-relaxed text-rose-900">{error}</p>
-                  <button
-                    type="button"
-                    onClick={() => void fetchNextQuestion()}
-                    className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-rose-800"
-                  >
-                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                    <span>Retry</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {!isSignedIn && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAuth('signin')}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700"
+                      >
+                        <span>Sign in with Google</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void fetchNextQuestion()}
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-rose-800"
+                    >
+                      <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                      <span>Retry</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

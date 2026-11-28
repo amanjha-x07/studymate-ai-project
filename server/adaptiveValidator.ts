@@ -227,9 +227,9 @@ export function detectExplanationContradiction(params: {
 
   // 3. Check explicit final numerical conclusion against options
   const conclusionClauseRe =
-    /\b(?:therefore|thus|so|hence|final\s+answer|correct\s+(?:answer|value|result)|the\s+answer|average\s+waiting\s+time|\bawt\b|average\s+turnaround\s+time|\batat\b)\b([^.\n!?]*)/gi;
+    /\b(?:therefore|thus|so|hence|final\s+answer|correct\s+(?:answer|value|result)|the\s+answer|average\s+waiting\s+time|\bawt\b|average\s+turnaround\s+time|\batat\b)\b((?:[^.\n!?]|\.(?=\d))*)/gi;
   const numericConclusionRe =
-    /(?:\bis\b|\bequals\b|=|:|≈)\s*(-?\d+(?:\.\d+)?(?:\s*\/\s*\d+(?:\.\d+)?)?)(?=\s*(?:%|ms|s|sec|seconds?|units?|ns|us|µs|bytes?|bits?|\b|$|[),;]))/gi;
+    /(?:\bis\b|\bequals\b|=|:|≈)\s*(-?\d+(?:\.\d+)?(?:\s*\/\s*\d+(?:\.\d+)?)?)(?!\.\d)(?=\s*(?:%|°[CF]?|[a-zA-Z]+|$|[),;.]))/gi;
   const concludedNumbers: number[] = [];
 
   let clauseMatch: RegExpExecArray | null;

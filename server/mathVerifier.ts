@@ -154,8 +154,12 @@ export function normalizeMathExpression(expr: string): string {
   );
 
   return out
-    // Insert * between digit and letter/open-paren (e.g., 2x -> 2*x), avoiding scientific notation like 1e-5
-    .replace(/(\d)\s*([a-df-zA-DF-Z(])/g, '$1*$2')
+    // Insert * between digit and letter/open-paren (e.g., 2x -> 2*x), preserving identifiers like log2/log10 and scientific notation like 1e-5
+    .replace(
+      /([a-zA-Z_][a-zA-Z0-9_]*)|(\d)\s*([a-df-zA-DF-Z(])/g,
+      (_m, ident?: string, digit?: string, next?: string) =>
+        ident ? ident : `${digit}*${next}`
+    )
     // Insert * between closing paren and opening paren or letter/digit: )( -> )*(, )x -> )*x
     .replace(/\)\s*([a-zA-Z0-9(])/g, ')*$1');
 }

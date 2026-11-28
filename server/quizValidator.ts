@@ -68,17 +68,25 @@ function detectDistractorUnitSuffix(options: string[]): string {
   return '';
 }
 
-function formatScalarForQuiz(value: number, options: string[]): string {
+function formatScalarForQuiz(
+  value: number,
+  options: string[],
+  allowPercentScale = false
+): string {
   const unitSuffix = detectDistractorUnitSuffix(options);
-  const rounded = Number.isInteger(value)
-    ? String(value)
-    : Math.abs(value - Math.round(value)) <= 1e-6
-      ? String(Math.round(value))
-      : Number(value.toFixed(2)).toString();
+  const displayValue =
+    allowPercentScale && unitSuffix === '%' && value >= 0 && value <= 1.0001
+      ? value * 100
+      : value;
+  const rounded = Number.isInteger(displayValue)
+    ? String(displayValue)
+    : Math.abs(displayValue - Math.round(displayValue)) <= 1e-6
+      ? String(Math.round(displayValue))
+      : Number(displayValue.toFixed(2)).toString();
   // Preserve 2 decimals if other options consistently show 2 decimals (e.g. 2.00, 3.33, 4.00)
   const twoDecCount = options.filter((o) => /\.\d{2}\b/.test(o)).length;
   const formatted =
-    !Number.isInteger(value) && twoDecCount >= 2 ? value.toFixed(2) : rounded;
+    !Number.isInteger(displayValue) && twoDecCount >= 2 ? displayValue.toFixed(2) : rounded;
   return `${formatted}${unitSuffix}`;
 }
 
@@ -106,33 +114,41 @@ function buildDistinctNumericDistractor(
   allowPercentScale: boolean,
   attemptOffset: number
 ): string {
-  const step = Math.abs(baseValue) < 1 ? 0.15 : Math.abs(baseValue) < 10 ? 0.67 : Math.max(1, Math.round(Math.abs(baseValue) * 0.2));
+  const displayBase =
+    allowPercentScale && unitSuffix === '%' && baseValue >= 0 && baseValue <= 1.0001
+      ? baseValue * 100
+      : baseValue;
+  const step = Math.abs(displayBase) < 1 ? 0.15 : Math.abs(displayBase) < 10 ? 0.67 : Math.max(1, Math.round(Math.abs(displayBase) * 0.2));
   const candidates = [
-    baseValue + step * (attemptOffset + 1),
-    Math.max(0, baseValue - step * (attemptOffset + 1)),
-    baseValue + (attemptOffset + 2) * (Number.isInteger(baseValue) ? 2 : 1.33),
-    Math.max(0, baseValue * 1.5 + attemptOffset + 1),
-    baseValue + attemptOffset + 3.25,
+    displayBase + step * (attemptOffset + 1),
+    Math.max(0, displayBase - step * (attemptOffset + 1)),
+    displayBase + (attemptOffset + 2) * (Number.isInteger(displayBase) ? 2 : 1.33),
+    Math.max(0, displayBase * 1.5 + attemptOffset + 1),
+    displayBase + attemptOffset + 3.25,
   ];
 
   for (const cand of candidates) {
-    const rounded = Number.isInteger(baseValue)
+    const rounded = Number.isInteger(displayBase)
       ? Math.round(cand)
       : Number(cand.toFixed(2));
-    if (approxEq(rounded, baseValue)) continue;
-    const text = `${!Number.isInteger(baseValue) && existingOptions.some((o) => /\.\d{2}\b/.test(o)) ? rounded.toFixed(2) : rounded}${unitSuffix}`;
+    const compareVal =
+      allowPercentScale && unitSuffix === '%' && baseValue >= 0 && baseValue <= 1.0001
+        ? rounded / 100
+        : rounded;
+    if (approxEq(compareVal, baseValue)) continue;
+    const text = `${!Number.isInteger(displayBase) && existingOptions.some((o) => /\.\d{2}\b/.test(o)) ? rounded.toFixed(2) : rounded}${unitSuffix}`;
     const collides = existingOptions.some((existing) => {
       if (!existing) return false;
       const exNum = extractSingleNumeric(existing);
       if (exNum !== null && approxEq(exNum, rounded)) return true;
-      return optionMatchesNumericValue(existing, rounded, allowPercentScale);
+      return optionMatchesNumericValue(existing, compareVal, allowPercentScale);
     });
     if (!collides) {
       return text;
     }
   }
 
-  return `${Number((baseValue + attemptOffset + 5.5).toFixed(2))}${unitSuffix}`;
+  return `${Number((displayBase + attemptOffset + 5.5).toFixed(2))}${unitSuffix}`;
 }
 
 export function detectNumericalQuizIntent(
@@ -765,7 +781,47 @@ export function validateQuizQuestion(candidate: QuizCandidateQuestion): QuizVali
   let specForMathVerifier: VerificationSpec = specToUse;
   let finalAnswerForMathVerifier: string | undefined = chosenOptionText;
 
-  if (scalarExpected !== null && !isUnitExpression && optValidation.valid) {
+  if (scalarExpected !== null && isUnitExpression && unitEvaluated && optValidation.valid) {
+    try {
+      const chosenEval = math.evaluate(normalizeMathExpression(chosenOptionText));
+      if (
+        chosenEval &&
+        typeof chosenEval === 'object' &&
+        math.isUnit(chosenEval) &&
+        math.isUnit(unitEvaluated) &&
+        chosenEval.equalBase(unitEvaluated)
+      ) {
+        const unitName = chosenEval.formatUnits();
+        if (unitName) {
+          const exactInOptUnit = unitEvaluated.toNumber(unitName);
+          const chosenInOptUnit = chosenEval.toNumber(unitName);
+          if (
+            Number.isFinite(exactInOptUnit) &&
+            Number.isFinite(chosenInOptUnit) &&
+            approxEq(chosenInOptUnit, exactInOptUnit)
+          ) {
+            finalAnswerForMathVerifier = `${exactInOptUnit} ${unitName}`;
+            const rawExpected = specToUse.expectedNumericOrMatrixResult?.trim();
+            if (rawExpected) {
+              const parsedExp = extractSingleNumeric(rawExpected);
+              if (
+                parsedExp !== null &&
+                Math.abs(parsedExp - exactInOptUnit) <= 0.0055 &&
+                Math.abs(parsedExp - Number(exactInOptUnit.toFixed(2))) <= 1e-6
+              ) {
+                specForMathVerifier = {
+                  ...specToUse,
+                  expectedNumericOrMatrixResult: String(exactInOptUnit),
+                };
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Leave defaults for verifyMathSolution
+    }
+  } else if (scalarExpected !== null && !isUnitExpression && optValidation.valid) {
     const rawExpected = specToUse.expectedNumericOrMatrixResult?.trim();
     if (rawExpected) {
       const isPctExpected = /%\s*$/.test(rawExpected);
@@ -1010,7 +1066,7 @@ export function repairNumericalQuizQuestion(
     allowPercentScale =
       specToUse.problemType === 'probability' || /probability/i.test(candidate.question);
     const exprDisplay = specToUse.expressionToEvaluate?.trim() || candidate.question;
-    cleanExplanation = `Evaluating ${exprDisplay} yields ${formatSchedulingNumber(scalarExpected)}. Therefore, the correct answer is ${formatScalarForQuiz(scalarExpected, rawOptions)}.`;
+    cleanExplanation = `Evaluating ${exprDisplay} yields ${formatSchedulingNumber(scalarExpected)}. Therefore, the correct answer is ${formatScalarForQuiz(scalarExpected, rawOptions, allowPercentScale)}.`;
   }
 
   const repairedOptions = [...rawOptions];
@@ -1059,7 +1115,11 @@ export function repairNumericalQuizQuestion(
     } else {
       // No option matched: place verified answer at preferredIdx
       finalCorrectIdx = preferredIdx;
-      repairedOptions[finalCorrectIdx] = formatScalarForQuiz(scalarExpected, repairedOptions);
+      repairedOptions[finalCorrectIdx] = formatScalarForQuiz(
+        scalarExpected,
+        repairedOptions,
+        allowPercentScale
+      );
     }
 
     // Also eliminate any empty or pairwise colliding distractors

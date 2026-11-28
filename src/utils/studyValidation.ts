@@ -13,14 +13,24 @@ export const STUDY_LIMITS = {
   maxQuizTopicLength: 1000,
   maxPracticeTopicLength: 1000,
   maxSolveTopicLength: 2000,
+  maxNotesTopicLength: 8000,
   maxChatMessageLength: 2000,
+  maxChatModelMessageLength: 8000,
+  maxChatMessages: 24,
+  maxChatTotalChars: 24_000,
+  maxChatImages: 3,
+  maxChatTotalImageBytes: 10 * 1024 * 1024,
+  maxConversationHistoryTurns: 8,
+  maxConversationHistoryTotalChars: 12_000,
+  maxImageBinaryBytes: 6 * 1024 * 1024,
+  maxImageBase64Length: 8_400_000,
   maxLanguageLength: 64,
 } as const;
 
 export const EXPLAIN_QUIZ_VALIDATION_ERROR =
   'Please enter a valid topic, concept, or question (1–1000 characters) and select a valid language and mode.';
 export const NOTES_VALIDATION_ERROR =
-  'Please enter a valid topic, concept, or question and select a valid language and mode.';
+  'Please enter a valid topic, concept, or question (1–8000 characters) and select a valid language and mode.';
 export const PRACTICE_VALIDATION_ERROR =
   'Please enter a valid topic or subject (1–1000 characters) to start Adaptive Practice.';
 export const SOLVE_LENGTH_ERROR = 'Question text is too long (maximum 2000 characters).';
@@ -203,23 +213,29 @@ export interface ParsedStudyBody {
 
 export function parseStudyRequestBody(
   body: unknown,
-  options: { maxTopicLength?: number | null } = {}
+  options: { maxTopicLength?: number } = {}
 ): ParsedStudyBody | null {
+  const requestedLimit = options.maxTopicLength;
   const maxTopicLength =
-    options.maxTopicLength === undefined
-      ? STUDY_LIMITS.maxExplainTopicLength
-      : options.maxTopicLength;
+    typeof requestedLimit === 'number' &&
+    Number.isFinite(requestedLimit) &&
+    requestedLimit >= STUDY_LIMITS.minTopicLength
+      ? Math.min(Math.floor(requestedLimit), STUDY_LIMITS.maxNotesTopicLength)
+      : STUDY_LIMITS.maxExplainTopicLength;
+
   const record =
-    body && typeof body === 'object' ? (body as Record<string, unknown>) : undefined;
+    body && typeof body === 'object' && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : undefined;
 
   const topic = normalizeTopicInput(record?.topic);
   const language = parseLanguageParam(record?.language);
   const learningMode = parseLearningModeParam(record?.learningMode);
 
-  if (!topic) {
+  if (!topic || topic.includes('\u0000')) {
     return null;
   }
-  if (maxTopicLength !== null && topic.length > maxTopicLength) {
+  if (topic.length > maxTopicLength) {
     return null;
   }
   if (!language || !learningMode) {
@@ -273,7 +289,12 @@ export function validateClientStudySubmission(params: {
 
   if (feature === 'notes') {
     const cleanTopic = extractCleanTopic(normalizedRaw, 'notes');
-    if (!cleanTopic || !parsedLanguage || !parsedMode) {
+    if (
+      !cleanTopic ||
+      cleanTopic.length > STUDY_LIMITS.maxNotesTopicLength ||
+      !parsedLanguage ||
+      !parsedMode
+    ) {
       return { ok: false, error: NOTES_VALIDATION_ERROR };
     }
     return {
@@ -344,6 +365,12 @@ export function validateClientStudySubmission(params: {
     return {
       ok: false,
       error: 'Please select a valid language and learning mode.',
+    };
+  }
+  if (normalizedRaw.length > STUDY_LIMITS.maxChatMessageLength) {
+    return {
+      ok: false,
+      error: 'Message is too long (maximum 2000 characters).',
     };
   }
   if (!normalizedRaw && !hasImage) {

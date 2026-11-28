@@ -27,11 +27,92 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isAnonymousGuest() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider == 'anonymous';
     }
 
     function isOwner(userId) {
       return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function expectedDailyDateKey() {
+      return string(request.time.year())
+        + '_'
+        + string(request.time.month())
+        + '_'
+        + string(request.time.day());
+    }
+
+    function expectedDailyUsageId(uid) {
+      return uid + '_' + expectedDailyDateKey();
+    }
+
+    function isWithinTierDailyLimits(data) {
+      return (
+        isAnonymousGuest()
+        && data.explain <= 3
+        && data.solve <= 2
+        && data.notes <= 1
+        && data.quiz <= 1
+        && data.practice <= 2
+        && data.chat <= 3
+      ) || (
+        isVerifiedUser()
+        && data.explain <= 20
+        && data.solve <= 20
+        && data.notes <= 10
+        && data.quiz <= 10
+        && data.practice <= 10
+        && data.chat <= 20
+      );
+    }
+
+    function isValidDailyUsage(data, usageId) {
+      return data.keys().hasAll([
+          'uid',
+          'dateKey',
+          'explain',
+          'solve',
+          'notes',
+          'quiz',
+          'practice',
+          'chat',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'dateKey',
+          'explain',
+          'solve',
+          'notes',
+          'quiz',
+          'practice',
+          'chat',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.dateKey is string
+        && data.dateKey == expectedDailyDateKey()
+        && usageId == expectedDailyUsageId(request.auth.uid)
+        && data.explain is int && data.explain >= 0
+        && data.solve is int && data.solve >= 0
+        && data.notes is int && data.notes >= 0
+        && data.quiz is int && data.quiz >= 0
+        && data.practice is int && data.practice >= 0
+        && data.chat is int && data.chat >= 0
+        && isWithinTierDailyLimits(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // Entity Validation Blueprints (no existing() or diff() inside)
@@ -67,7 +148,7 @@ service cloud.firestore {
         && data.preferredLanguage is string
         && data.preferredLanguage.size() >= 1
         && data.preferredLanguage.size() <= 64
-        && data.preferredMode in ['new', 'revision', 'step-by-step']
+        && data.preferredMode in ['new', 'revision', 'step-by-step', 'adaptive']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -103,7 +184,7 @@ service cloud.firestore {
         && data.language is string
         && data.language.size() >= 1
         && data.language.size() <= 64
-        && data.learningMode in ['new', 'revision', 'step-by-step']
+        && data.learningMode in ['new', 'revision', 'step-by-step', 'adaptive']
         && data.messageCount is int
         && data.messageCount >= 0
         && data.messageCount <= 500
@@ -260,6 +341,7 @@ service cloud.firestore {
           && isValidId(chatId)
           && isOwner(userId)
           && isValidChatSession(incoming(), userId)
+          && incoming().messageCount >= 1
           && existsAfter(/databases/$(database)/documents/users/$(userId))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -274,7 +356,7 @@ service cloud.firestore {
             // Action: Rename chat
             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
             ||
-            // Action: Append turn / replace edited turn / update chat metadata
+            // Action: Append turn / replace edited turn (strict monotonic +1 increment, capped at 500)
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'title',
@@ -284,7 +366,7 @@ service cloud.firestore {
                 'lastMessagePreview',
                 'updatedAt'
               ])
-              && incoming().messageCount >= 0
+              && incoming().messageCount == existing().messageCount + 1
               && incoming().messageCount <= 500
             )
           );
@@ -310,7 +392,20 @@ service cloud.firestore {
             && isValidChatMessage(incoming(), userId, chatId)
             && incoming().createdAt == request.time
             && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.ownerId == request.auth.uid
-            && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.updatedAt == request.time;
+            && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.updatedAt == request.time
+            && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.messageCount <= 500
+            && (
+              (
+                !exists(/databases/$(database)/documents/users/$(userId)/chats/$(chatId))
+                && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.messageCount >= 1
+              )
+              ||
+              (
+                exists(/databases/$(database)/documents/users/$(userId)/chats/$(chatId))
+                && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.messageCount
+                  == get(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.messageCount + 1
+              )
+            );
           allow update: if false;
           allow delete: if isValidId(userId)
             && isValidId(chatId)
@@ -362,6 +457,43 @@ service cloud.firestore {
           && isOwner(userId)
           && existing().ownerId == request.auth.uid;
       }
+    }
+
+    // 5. Persistent per-UID daily AI usage counters (strict monotonic +1 per call, no delete/list)
+    match /dailyUsage/{usageId} {
+      allow get: if isValidId(usageId)
+        && (isAnonymousGuest() || isVerifiedUser())
+        && usageId == expectedDailyUsageId(request.auth.uid)
+        && (resource == null || existing().uid == request.auth.uid);
+      allow list: if false;
+      allow create: if isValidId(usageId)
+        && (isAnonymousGuest() || isVerifiedUser())
+        && isValidDailyUsage(incoming(), usageId)
+        && (incoming().explain + incoming().solve + incoming().notes + incoming().quiz + incoming().practice + incoming().chat) == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(usageId)
+        && (isAnonymousGuest() || isVerifiedUser())
+        && isValidDailyUsage(incoming(), usageId)
+        && incoming().uid == existing().uid
+        && incoming().dateKey == existing().dateKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().explain >= existing().explain
+        && incoming().explain <= existing().explain + 1
+        && incoming().solve >= existing().solve
+        && incoming().solve <= existing().solve + 1
+        && incoming().notes >= existing().notes
+        && incoming().notes <= existing().notes + 1
+        && incoming().quiz >= existing().quiz
+        && incoming().quiz <= existing().quiz + 1
+        && incoming().practice >= existing().practice
+        && incoming().practice <= existing().practice + 1
+        && incoming().chat >= existing().chat
+        && incoming().chat <= existing().chat + 1
+        && (incoming().explain + incoming().solve + incoming().notes + incoming().quiz + incoming().practice + incoming().chat)
+          == (existing().explain + existing().solve + existing().notes + existing().quiz + existing().practice + existing().chat) + 1;
+      allow delete: if false;
     }
   }
 }

@@ -32,6 +32,7 @@ import {
   type ChatMessage,
   type ComposerMode,
   type ConceptPerformance,
+  type DailyQuotaSummary,
   type ExplainResponse,
   type ImageAttachment,
   type LanguageCode,
@@ -44,7 +45,13 @@ import {
 } from './types/study';
 import { detectStudyIntent, extractCleanTopic } from './utils/intentRouter';
 import { prepareMessageEditTurn } from './utils/messageEdit';
-import { formatUserFacingError, postApiJson } from './utils/networkError';
+import {
+  formatUserFacingError,
+  getApiJson,
+  isAuthRequiredError,
+  isQuotaLimitError,
+  postApiJson,
+} from './utils/networkError';
 import {
   normalizeTopicInput,
   PRACTICE_VALIDATION_ERROR,
@@ -53,8 +60,86 @@ import {
   validateClientStudySubmission,
 } from './utils/studyValidation';
 
-function toFirestoreSafeMode(mode: LearningModeId): 'new' | 'revision' | 'step-by-step' {
-  return mode === 'adaptive' ? 'new' : mode;
+function getSafeErrorLogInfo(err: unknown): { name: string; code?: string } {
+  const name = err instanceof Error ? err.name : 'Error';
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '').slice(0, 64)
+      : undefined;
+  return code ? { name, code } : { name };
+}
+
+function buildBoundedChatPayload(history: ChatApiMessage[]): ChatApiMessage[] {
+  const normalized: ChatApiMessage[] = [];
+  for (const item of history.slice(-STUDY_LIMITS.maxChatMessages)) {
+    const role = item.role === 'model' ? 'model' : 'user';
+    const maxLen =
+      role === 'model'
+        ? STUDY_LIMITS.maxChatModelMessageLength
+        : STUDY_LIMITS.maxChatMessageLength;
+    const text = (item.text || '').trim().slice(0, maxLen);
+    const hasImage = role === 'user' && Boolean(item.image);
+    if (role === 'model' && !text) continue;
+    if (role === 'user' && !text && !hasImage) continue;
+    if (normalized.length === 0 && role === 'model') continue;
+    if (role === 'model' && normalized[normalized.length - 1]?.role === 'model') continue;
+
+    normalized.push({
+      role,
+      text,
+      ...(hasImage && item.image ? { image: item.image } : {}),
+    });
+  }
+
+  let keptImages = 0;
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (normalized[i].image) {
+      keptImages += 1;
+      if (keptImages > STUDY_LIMITS.maxChatImages) {
+        const { image: _dropped, ...withoutImg } = normalized[i];
+        normalized[i] = withoutImg.text ? withoutImg : { ...withoutImg, text: '[Image Question]' };
+      }
+    }
+  }
+
+  let totalChars = normalized.reduce((sum, m) => sum + m.text.length, 0);
+  while (totalChars > STUDY_LIMITS.maxChatTotalChars && normalized.length > 1) {
+    const removed = normalized.shift();
+    if (removed) totalChars -= removed.text.length;
+    while (normalized.length > 1 && normalized[0]?.role === 'model') {
+      const leadingModel = normalized.shift();
+      if (leadingModel) totalChars -= leadingModel.text.length;
+    }
+  }
+
+  return normalized;
+}
+
+function buildBoundedConversationHistory(
+  history: ChatApiMessage[]
+): Array<{ role: 'user' | 'assistant'; text: string }> {
+  const turns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  for (const m of history.slice(0, -1).slice(-STUDY_LIMITS.maxConversationHistoryTurns)) {
+    if (typeof m.text !== 'string') continue;
+    const text = m.text.trim().slice(0, STUDY_LIMITS.maxChatMessageLength);
+    if (!text) continue;
+    const role: 'user' | 'assistant' = m.role === 'model' ? 'assistant' : 'user';
+    if (turns.length === 0 && role === 'assistant') continue;
+    if (role === 'assistant' && turns[turns.length - 1]?.role === 'assistant') continue;
+    turns.push({ role, text });
+  }
+
+  let totalChars = turns.reduce((sum, t) => sum + t.text.length, 0);
+  while (totalChars > STUDY_LIMITS.maxConversationHistoryTotalChars && turns.length > 0) {
+    const removed = turns.shift();
+    if (removed) totalChars -= removed.text.length;
+    while (turns.length > 0 && turns[0]?.role === 'assistant') {
+      const leadingAssistant = turns.shift();
+      if (leadingAssistant) totalChars -= leadingAssistant.text.length;
+    }
+  }
+
+  return turns;
 }
 
 function serializeSolveForHistory(solved: SolveResponse): string {
@@ -162,10 +247,13 @@ function StudyWorkspace({
 }: WorkspaceProps) {
   const {
     user,
+    isGuest,
+    isGoogleUser,
     authReady,
     authBusy,
     authError,
     profileReady,
+    ensureGuestSession,
     signInWithGoogle,
     signOutUser,
     clearAuthError,
@@ -194,8 +282,9 @@ function StudyWorkspace({
   const [practiceTopicDraft, setPracticeTopicDraft] = useState('');
   const [practiceTopicError, setPracticeTopicError] = useState<string | null>(null);
   const [lastTopicContext, setLastTopicContext] = useState<string>('');
+  const [quotaSummary, setQuotaSummary] = useState<DailyQuotaSummary | null>(null);
 
-  // Saved chats state (Firestore when signed in)
+  // Saved chats state (Firestore when signed in with Google)
   const [savedChats, setSavedChats] = useState<SavedChatSession[]>([]);
   const [chatsLoading, setChatsLoading] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -208,6 +297,13 @@ function StudyWorkspace({
 
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const prevUserIdRef = useRef<string | null>(null);
+  const prevIsGoogleUserRef = useRef<boolean>(false);
+  const pendingGuestMigrationRef = useRef<{
+    messages: ChatMessage[];
+    masteryRecords: ConceptPerformance[];
+    language: LanguageCode;
+    learningMode: LearningModeId;
+  } | null>(null);
   const lastRetryRef = useRef<PendingRetryAction | null>(null);
   const activeConversationNonceRef = useRef<number>(0);
   const submitLockRef = useRef<boolean>(false);
@@ -247,25 +343,66 @@ function StudyWorkspace({
     return () => window.removeEventListener('keydown', handleKey);
   }, [mobileSidebarOpen]);
 
-  // Subscribe to Firestore saved chats when authenticated & profile ready
+  // Load daily quota summary whenever active Firebase identity or tier changes
+  useEffect(() => {
+    if (!authReady || !user) {
+      setQuotaSummary(null);
+      return;
+    }
+
+    let cancelled = false;
+    void getApiJson<DailyQuotaSummary>(
+      '/api/study/quota',
+      'Unable to load daily usage limits'
+    )
+      .then((summary) => {
+        if (!cancelled) setQuotaSummary(summary);
+      })
+      .catch(() => {
+        // Non-fatal: quota also arrives in study POST responses
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid, isGoogleUser]);
+
+  // Clear attached image if user is not signed in with Google
+  useEffect(() => {
+    if (!isGoogleUser) {
+      setAttachedImage(undefined);
+    }
+  }, [isGoogleUser]);
+
+  // Subscribe to Firestore saved chats when authenticated with verified Google account
   useEffect(() => {
     const currentUid = user?.uid ?? null;
     const prevUid = prevUserIdRef.current;
+    const wasGoogle = prevIsGoogleUserRef.current;
 
     if (prevUid !== currentUid) {
-      activeConversationNonceRef.current += 1;
-      submitLockRef.current = false;
-      setActiveChatId(null);
-      setMessages([]);
-      setChatApiHistory([]);
-      setIsSending(false);
-      setRequestError(null);
-      setPracticeTopic(null);
-      lastRetryRef.current = null;
+      const keepGuestUpgradeSession = Boolean(
+        isGoogleUser && !wasGoogle && pendingGuestMigrationRef.current
+      );
       prevUserIdRef.current = currentUid;
+      if (!keepGuestUpgradeSession) {
+        activeConversationNonceRef.current += 1;
+        submitLockRef.current = false;
+        setActiveChatId(null);
+        setMessages([]);
+        setChatApiHistory([]);
+        setIsSending(false);
+        setRequestError(null);
+        setPracticeTopic(null);
+        lastRetryRef.current = null;
+      } else {
+        setActiveChatId(null);
+      }
     }
 
-    if (!authReady || !user || !profileReady) {
+    prevIsGoogleUserRef.current = isGoogleUser;
+
+    if (!authReady || !user || !isGoogleUser || !profileReady) {
       setSavedChats([]);
       setChatsLoading(false);
       return;
@@ -279,18 +416,63 @@ function StudyWorkspace({
         setChatsLoading(false);
       },
       (err) => {
-        console.error('Saved chats subscription error:', err);
+        console.error('Saved chats subscription failed:', getSafeErrorLogInfo(err));
         setChatsLoading(false);
       }
     );
 
     return unsubscribe;
-  }, [authReady, user, profileReady]);
+  }, [authReady, user, isGoogleUser, profileReady]);
 
-  // Subscribe to concept mastery
+  // Migrate pending guest conversation to Firestore once Google profile is ready
+  useEffect(() => {
+    if (!authReady || !user || !isGoogleUser || !profileReady || isSending || activeChatId) {
+      return;
+    }
+    const pending = pendingGuestMigrationRef.current;
+    if (!pending || pending.messages.length === 0) {
+      return;
+    }
+
+    const messagesToPersist = pending.messages.slice();
+    pending.messages = [];
+
+    const firstUser = messagesToPersist.find((m) => m.role === 'user');
+    const title = firstUser
+      ? deriveChatTitleFromInput(firstUser.text, firstUser.imageName)
+      : 'Study Chat';
+
+    void createChatWithMessages({
+      uid: user.uid,
+      title,
+      language: pending.language,
+      learningMode: pending.learningMode,
+      messages: messagesToPersist.map((m) => ({
+        role: m.role,
+        text: m.text || (m.hasImage ? '[Image Question]' : 'Message'),
+        hasImage: Boolean(m.hasImage),
+        imageName: m.imageName,
+        featureKind: m.featureKind,
+        composerMode: m.composerMode,
+      })),
+    })
+      .then((created) => {
+        setActiveChatId(created.chatId);
+        setMessages((prev) =>
+          prev.map((m, idx) =>
+            created.messageIds[idx] ? { ...m, firestoreId: created.messageIds[idx] } : m
+          )
+        );
+      })
+      .catch((err) => {
+        console.error('Failed to migrate guest conversation:', getSafeErrorLogInfo(err));
+      });
+  }, [authReady, user, isGoogleUser, profileReady, isSending, activeChatId]);
+
+  // Subscribe to concept mastery (and migrate guest concept mastery upon Google sign-in)
   useEffect(() => {
     if (!authReady) return;
-    if (!user) {
+    if (!user || !isGoogleUser) {
       setMasteryRecords(loadGuestConceptMastery());
       return;
     }
@@ -300,35 +482,62 @@ function StudyWorkspace({
       user.uid,
       (records) => {
         setMasteryRecords(records);
+
+        const pending = pendingGuestMigrationRef.current;
+        if (pending && pending.masteryRecords.length > 0) {
+          const toMigrate = pending.masteryRecords.slice();
+          pending.masteryRecords = [];
+
+          const existingByKey = new Map(records.map((r) => [r.conceptKey, r]));
+          const candidates = toMigrate.filter((guestRec) => {
+            if (guestRec.attempts <= 0) return false;
+            const existing = existingByKey.get(guestRec.conceptKey);
+            return !existing || existing.attempts === 0;
+          });
+
+          if (candidates.length > 0) {
+            void Promise.all(
+              candidates.map((rec) =>
+                saveConceptPerformance(user.uid, rec).catch((err) => {
+                  console.error(
+                    'Failed to migrate guest concept mastery:',
+                    getSafeErrorLogInfo(err)
+                  );
+                })
+              )
+            );
+          }
+          saveGuestConceptMastery([]);
+        }
       },
       (err) => {
-        console.error('Concept mastery subscription error:', err);
+        console.error('Concept mastery subscription failed:', getSafeErrorLogInfo(err));
       }
     );
 
     return unsubscribe;
-  }, [authReady, user, profileReady]);
+  }, [authReady, user, isGoogleUser, profileReady]);
 
   const handleSaveConceptRecord = useCallback(
     async (record: ConceptPerformance) => {
       setMasteryRecords((prev) => {
         const filtered = prev.filter((r) => r.conceptKey !== record.conceptKey);
         const next = [record, ...filtered].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-        if (!user) {
+        if (!user || !isGoogleUser) {
           saveGuestConceptMastery(next);
         }
         return next;
       });
 
-      if (user && profileReady) {
+      if (user && isGoogleUser && profileReady) {
         try {
           await saveConceptPerformance(user.uid, record);
         } catch (err) {
-          console.error('Failed to persist concept mastery:', err);
+          console.error('Failed to persist concept mastery:', getSafeErrorLogInfo(err));
         }
       }
     },
-    [user, profileReady]
+    [user, isGoogleUser, profileReady]
   );
 
   const handleClearTopicMastery = useCallback(
@@ -337,21 +546,21 @@ function StudyWorkspace({
       const snapshot = masteryRecords;
       setMasteryRecords((prev) => {
         const next = prev.filter((r) => r.subjectTopic.trim().toLowerCase() !== norm);
-        if (!user) {
+        if (!user || !isGoogleUser) {
           saveGuestConceptMastery(next);
         }
         return next;
       });
 
-      if (user && profileReady) {
+      if (user && isGoogleUser && profileReady) {
         try {
           await clearTopicConceptMastery(user.uid, snapshot, subjectTopic);
         } catch (err) {
-          console.error('Failed to clear topic mastery:', err);
+          console.error('Failed to clear topic mastery:', getSafeErrorLogInfo(err));
         }
       }
     },
-    [masteryRecords, user, profileReady]
+    [masteryRecords, user, isGoogleUser, profileReady]
   );
 
   const executeStudyTurn = useCallback(
@@ -376,15 +585,19 @@ function StudyWorkspace({
         let assistantTextForHistory = '';
 
         if (feature === 'chat') {
-          const payload = await postApiJson<{ reply?: string }>(
+          const payload = await postApiJson<{ reply?: string; quota?: DailyQuotaSummary }>(
             '/api/study/chat',
             {
-              messages: apiHistorySnapshot,
+              messages: buildBoundedChatPayload(apiHistorySnapshot),
               language,
               learningMode,
             },
             'Unable to send message right now'
           );
+
+          if (payload.quota) {
+            setQuotaSummary(payload.quota);
+          }
 
           if (!payload.reply) {
             throw new Error('Unable to send message right now. Please try again.');
@@ -400,15 +613,7 @@ function StudyWorkspace({
           };
         } else {
           const cleanTopic = extractCleanTopic(text, feature);
-          const safeMode = toFirestoreSafeMode(learningMode);
-          const priorTurnHistory = apiHistorySnapshot
-            .slice(0, -1)
-            .slice(-8)
-            .filter((m) => typeof m.text === 'string' && m.text.trim().length > 0)
-            .map((m) => ({
-              role: m.role,
-              text: m.text.trim().slice(0, 2000),
-            }));
+          const priorTurnHistory = buildBoundedConversationHistory(apiHistorySnapshot);
 
           if (feature === 'solve') {
             const solved = await postApiJson<SolveResponse>(
@@ -416,7 +621,7 @@ function StudyWorkspace({
               {
                 topic: cleanTopic,
                 language,
-                learningMode: safeMode,
+                learningMode,
                 ...(priorTurnHistory.length > 0
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
@@ -431,6 +636,9 @@ function StudyWorkspace({
               },
               'Unable to solve this question'
             );
+            if (solved.quota) {
+              setQuotaSummary(solved.quota);
+            }
             assistantTextForHistory = serializeSolveForHistory(solved);
             if (solved.detectedQuestion) {
               setLastTopicContext(toShortStudyTopic(solved.detectedQuestion));
@@ -451,13 +659,16 @@ function StudyWorkspace({
               {
                 topic: cleanTopic,
                 language,
-                learningMode: safeMode,
+                learningMode,
                 ...(priorTurnHistory.length > 0
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
               },
               'Unable to load explanation'
             );
+            if (explained.quota) {
+              setQuotaSummary(explained.quota);
+            }
             assistantTextForHistory = serializeExplainForHistory(explained);
             setLastTopicContext(toShortStudyTopic(explained.title || cleanTopic));
             assistantMessage = {
@@ -475,13 +686,16 @@ function StudyWorkspace({
               {
                 topic: cleanTopic,
                 language,
-                learningMode: safeMode,
+                learningMode,
                 ...(priorTurnHistory.length > 0
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
               },
               'Unable to generate smart notes'
             );
+            if (notes.quota) {
+              setQuotaSummary(notes.quota);
+            }
             assistantTextForHistory = serializeNotesForHistory(notes);
             setLastTopicContext(toShortStudyTopic(notes.topicTitle || cleanTopic));
             assistantMessage = {
@@ -499,13 +713,16 @@ function StudyWorkspace({
               {
                 topic: cleanTopic,
                 language,
-                learningMode: safeMode,
+                learningMode,
                 ...(priorTurnHistory.length > 0
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
               },
               'Unable to generate practice quiz'
             );
+            if (quiz.quota) {
+              setQuotaSummary(quiz.quota);
+            }
             assistantTextForHistory = serializeQuizForHistory(quiz);
             setLastTopicContext(toShortStudyTopic(quiz.topicTitle || cleanTopic));
             assistantMessage = {
@@ -531,13 +748,13 @@ function StudyWorkspace({
           { role: 'model', text: assistantTextForHistory },
         ]);
 
-        if (user && profileReady && persistedChatId) {
+        if (user && isGoogleUser && profileReady && persistedChatId) {
           try {
             const savedAssistantMsgId = await appendMessageToChat({
               uid: user.uid,
               chatId: persistedChatId,
               language,
-              learningMode: toFirestoreSafeMode(learningMode),
+              learningMode,
               nextMessageCount: savedCountBeforeAssistant + 1,
               message: {
                 role: 'assistant',
@@ -556,12 +773,19 @@ function StudyWorkspace({
               );
             }
           } catch (persistErr) {
-            console.error('Failed to persist assistant message:', persistErr);
+            console.error('Failed to persist assistant message:', getSafeErrorLogInfo(persistErr));
           }
         }
       } catch (err: unknown) {
         if (activeConversationNonceRef.current !== turnNonce) {
           return;
+        }
+        if (isQuotaLimitError(err) && err.quota) {
+          setQuotaSummary(err.quota);
+        }
+        if (isAuthRequiredError(err)) {
+          setAuthModalMode('signin');
+          setAuthModalOpen(true);
         }
         setRequestError(
           formatUserFacingError(
@@ -576,7 +800,7 @@ function StudyWorkspace({
         }
       }
     },
-    [language, learningMode, user, profileReady, nextClientMsgId]
+    [language, learningMode, user, isGoogleUser, profileReady, nextClientMsgId]
   );
 
   const submitPrompt = useCallback(
@@ -588,6 +812,26 @@ function StudyWorkspace({
       if (submitLockRef.current || isSending || loadingSavedChat) return;
       const trimmed = normalizeTopicInput(rawText);
       if (!trimmed && !image) return;
+
+      if (!authReady) return;
+      if (!user) {
+        const guestStarted = await ensureGuestSession();
+        if (!guestStarted) {
+          setComposerError('Unable to start your session. Please check your connection or sign in with Google.');
+          setAuthModalMode('signin');
+          setAuthModalOpen(true);
+          return;
+        }
+      }
+
+      if (image && !isGoogleUser) {
+        setComposerError(
+          'Image solving requires Google Sign-In. Sign in with Google to upload photos, or type your question in Guest Mode.'
+        );
+        setAuthModalMode('signin');
+        setAuthModalOpen(true);
+        return;
+      }
 
       const resolvedFeature =
         explicitFeature ??
@@ -671,16 +915,19 @@ function StudyWorkspace({
       setChatApiHistory(nextApiHistory);
 
       let targetChatId = activeChatId;
-      let countAfterUser = prevCount + 1;
+      const persistedTotalSoFar = targetChatId
+        ? (savedChats.find((c) => c.id === targetChatId)?.messageCount ?? prevCount)
+        : prevCount;
+      let countAfterUser = persistedTotalSoFar + 1;
 
-      if (user && profileReady) {
+      if (user && isGoogleUser && profileReady) {
         try {
           if (!targetChatId) {
             const created = await createChatWithMessages({
               uid: user.uid,
               title: deriveChatTitleFromInput(trimmed, image?.name),
               language,
-              learningMode: toFirestoreSafeMode(learningMode),
+              learningMode,
               messages: [
                 {
                   role: 'user',
@@ -710,7 +957,7 @@ function StudyWorkspace({
               uid: user.uid,
               chatId: targetChatId,
               language,
-              learningMode: toFirestoreSafeMode(learningMode),
+              learningMode,
               nextMessageCount: countAfterUser,
               message: {
                 role: 'user',
@@ -730,7 +977,7 @@ function StudyWorkspace({
             }
           }
         } catch (persistErr) {
-          console.error('Failed to persist user message:', persistErr);
+          console.error('Failed to persist user message:', getSafeErrorLogInfo(persistErr));
         }
       }
 
@@ -756,9 +1003,13 @@ function StudyWorkspace({
       lastTopicContext,
       chatApiHistory,
       activeChatId,
+      savedChats,
+      authReady,
       user,
+      isGoogleUser,
       profileReady,
       language,
+      ensureGuestSession,
       executeStudyTurn,
       nextClientMsgId,
     ]
@@ -768,6 +1019,17 @@ function StudyWorkspace({
     async (messageId: string, editedRawText: string): Promise<string | null> => {
       if (submitLockRef.current || isSending || loadingSavedChat) {
         return 'Please wait for the current response to finish before editing.';
+      }
+      if (!authReady) {
+        return 'Checking your session. Please try again in a moment.';
+      }
+      if (!user) {
+        const guestStarted = await ensureGuestSession();
+        if (!guestStarted) {
+          setAuthModalMode('signin');
+          setAuthModalOpen(true);
+          return 'Unable to start your session. Please check your connection or sign in with Google.';
+        }
       }
 
       const prepared = prepareMessageEditTurn({
@@ -781,6 +1043,12 @@ function StudyWorkspace({
 
       if (!prepared.ok) {
         return prepared.error;
+      }
+
+      if (prepared.image && !isGoogleUser) {
+        setAuthModalMode('signin');
+        setAuthModalOpen(true);
+        return 'Image solving requires Google Sign-In. Please sign in with Google to edit image prompts.';
       }
 
       submitLockRef.current = true;
@@ -797,16 +1065,21 @@ function StudyWorkspace({
       setChatApiHistory(prepared.nextApiHistory);
 
       let targetChatId = activeChatId;
-      const countAfterEdit = prepared.editedIndex + 1;
+      const persistedTotalBeforeEdit = targetChatId
+        ? (savedChats.find((c) => c.id === targetChatId)?.messageCount ?? prepared.editedIndex)
+        : prepared.editedIndex;
+      const countAfterEdit = targetChatId
+        ? persistedTotalBeforeEdit + 1
+        : prepared.editedIndex + 1;
 
-      if (user && profileReady) {
+      if (user && isGoogleUser && profileReady) {
         try {
           if (targetChatId) {
             const newFirestoreMsgId = await replaceUserMessageAndTruncateInChat({
               uid: user.uid,
               chatId: targetChatId,
               language,
-              learningMode: toFirestoreSafeMode(learningMode),
+              learningMode,
               editedIndex: prepared.editedIndex,
               replacedMessageIds: prepared.replacedFirestoreIds,
               editedMessage: {
@@ -834,7 +1107,7 @@ function StudyWorkspace({
                 prepared.updatedUserMessage.imageName
               ),
               language,
-              learningMode: toFirestoreSafeMode(learningMode),
+              learningMode,
               messages: prepared.nextMessages.map((m) => ({
                 role: m.role,
                 text: m.text || (m.hasImage ? '[Image Question]' : 'Message'),
@@ -855,7 +1128,7 @@ function StudyWorkspace({
             }
           }
         } catch (persistErr) {
-          console.error('Failed to persist edited message:', persistErr);
+          console.error('Failed to persist edited message:', getSafeErrorLogInfo(persistErr));
         }
       }
 
@@ -895,8 +1168,12 @@ function StudyWorkspace({
       learningMode,
       lastTopicContext,
       activeChatId,
+      savedChats,
+      authReady,
       user,
+      isGoogleUser,
       profileReady,
+      ensureGuestSession,
       executeStudyTurn,
     ]
   );
@@ -922,7 +1199,7 @@ function StudyWorkspace({
 
   const handleSelectSavedChat = useCallback(
     async (chatId: string) => {
-      if (!user) return;
+      if (!user || !isGoogleUser) return;
       activeConversationNonceRef.current += 1;
       submitLockRef.current = false;
       setLoadingSavedChat(true);
@@ -945,7 +1222,7 @@ function StudyWorkspace({
           }))
         );
       } catch (err: unknown) {
-        console.error('Failed to load saved chat:', err);
+        console.error('Failed to load saved chat:', getSafeErrorLogInfo(err));
         setRequestError(
           formatUserFacingError(
             err,
@@ -956,26 +1233,26 @@ function StudyWorkspace({
         setLoadingSavedChat(false);
       }
     },
-    [user]
+    [user, isGoogleUser]
   );
 
   const handleRenameSavedChat = useCallback(
     async (chatId: string, newTitle: string) => {
-      if (!user) return;
+      if (!user || !isGoogleUser) return;
       await renameUserChat(user.uid, chatId, newTitle);
     },
-    [user]
+    [user, isGoogleUser]
   );
 
   const handleDeleteSavedChat = useCallback(
     async (chatId: string) => {
-      if (!user) return;
+      if (!user || !isGoogleUser) return;
       await deleteUserChat(user.uid, chatId);
       if (activeChatId === chatId) {
         handleNewChat();
       }
     },
-    [user, activeChatId, handleNewChat]
+    [user, isGoogleUser, activeChatId, handleNewChat]
   );
 
   const handleOpenPracticeFromNav = useCallback(() => {
@@ -996,11 +1273,25 @@ function StudyWorkspace({
   }, []);
 
   const handleContinueWithGoogle = useCallback(async () => {
-    const ok = await signInWithGoogle(language, toFirestoreSafeMode(learningMode));
-    if (ok) {
-      setAuthModalOpen(false);
+    if (isGuest) {
+      pendingGuestMigrationRef.current = {
+        messages: messages.slice(),
+        masteryRecords: masteryRecords.slice(),
+        language,
+        learningMode,
+      };
+    } else {
+      pendingGuestMigrationRef.current = null;
     }
-  }, [signInWithGoogle, language, learningMode]);
+
+    const ok = await signInWithGoogle(language, learningMode);
+    if (ok) {
+      setComposerError(null);
+      setAuthModalOpen(false);
+    } else {
+      pendingGuestMigrationRef.current = null;
+    }
+  }, [isGuest, messages, masteryRecords, signInWithGoogle, language, learningMode]);
 
   const handleToggleSidebar = useCallback(() => {
     if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
@@ -1013,12 +1304,13 @@ function StudyWorkspace({
   const inPracticeView = practiceTopic !== null;
 
   const sidebarProps = {
-    isSignedIn: Boolean(user),
+    isSignedIn: isGoogleUser,
     user,
     chats: savedChats,
     activeChatId,
     chatsLoading,
     inPracticeView,
+    quotaSummary,
     onNewChat: handleNewChat,
     onSelectChat: (chatId: string) => void handleSelectSavedChat(chatId),
     onRenameChat: handleRenameSavedChat,
@@ -1034,6 +1326,7 @@ function StudyWorkspace({
     },
     onSignOut: () => {
       setMobileSidebarOpen(false);
+      pendingGuestMigrationRef.current = null;
       void signOutUser();
     },
   };
@@ -1078,6 +1371,7 @@ function StudyWorkspace({
           sidebarOpen={desktopSidebarOpen}
           inPracticeView={inPracticeView}
           user={user}
+          isGoogleUser={isGoogleUser}
           authReady={authReady}
           onToggleSidebar={handleToggleSidebar}
           onNewChat={handleNewChat}
@@ -1138,7 +1432,9 @@ function StudyWorkspace({
                 topic={practiceTopic}
                 language={language}
                 masteryRecords={masteryRecords}
-                isSignedIn={Boolean(user)}
+                isSignedIn={isGoogleUser}
+                canCallApi={Boolean(authReady && user)}
+                onQuotaUpdated={setQuotaSummary}
                 onSaveConceptRecord={handleSaveConceptRecord}
                 onClearTopicMastery={handleClearTopicMastery}
                 onExplainConcept={(conceptTopic) => {
@@ -1215,10 +1511,13 @@ function StudyWorkspace({
             }}
             learningMode={learningMode}
             isBusy={isSending || loadingSavedChat}
+            canUploadImage={isGoogleUser}
+            quotaSummary={quotaSummary}
             hasConversationHistory={messages.length > 0}
             languageInfo={activeLanguageInfo}
             validationError={composerError}
             inputRef={composerInputRef}
+            onRequireSignInForImage={() => handleOpenAuth('signin')}
             onSend={(text, image) => void submitPrompt(text, image)}
           />
         )}
@@ -1230,6 +1529,8 @@ function StudyWorkspace({
         language={language}
         learningMode={learningMode}
         user={user}
+        isGoogleUser={isGoogleUser}
+        quotaSummary={quotaSummary}
         onLanguageChange={(nextLang) => {
           setComposerError(null);
           onLanguageChange(nextLang);
@@ -1253,7 +1554,10 @@ function StudyWorkspace({
         initialMode={authModalMode}
         authBusy={authBusy}
         authError={authError}
-        hasGuestChatMessages={!user && messages.length > 0}
+        hasGuestChatMessages={
+          !isGoogleUser &&
+          (messages.length > 0 || masteryRecords.some((r) => r.attempts > 0))
+        }
         onClose={() => setAuthModalOpen(false)}
         onContinueWithGoogle={handleContinueWithGoogle}
         onClearError={clearAuthError}
@@ -1267,7 +1571,7 @@ export default function App() {
   const [learningMode, setLearningMode] = useState<LearningModeId>('new');
 
   return (
-    <AuthProvider language={language} learningMode={toFirestoreSafeMode(learningMode)}>
+    <AuthProvider language={language} learningMode={learningMode}>
       <StudyWorkspace
         language={language}
         learningMode={learningMode}

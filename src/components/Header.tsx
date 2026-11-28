@@ -13,6 +13,7 @@ interface HeaderProps {
   sidebarOpen: boolean;
   inPracticeView: boolean;
   user: FirebaseUser | null;
+  isGoogleUser: boolean;
   authReady: boolean;
   onToggleSidebar: () => void;
   onNewChat: () => void;
@@ -26,6 +27,7 @@ export const Header: React.FC<HeaderProps> = ({
   sidebarOpen,
   inPracticeView,
   user,
+  isGoogleUser,
   authReady,
   onToggleSidebar,
   onNewChat,
@@ -89,7 +91,7 @@ export const Header: React.FC<HeaderProps> = ({
           <span className="hidden sm:inline">New Chat</span>
         </button>
 
-        {authReady && !user && (
+        {authReady && !isGoogleUser && (
           <button
             type="button"
             onClick={() => onOpenAuth('signin')}
@@ -100,7 +102,7 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         )}
 
-        {authReady && user && (
+        {authReady && isGoogleUser && user && (
           <button
             type="button"
             onClick={onOpenSettings}

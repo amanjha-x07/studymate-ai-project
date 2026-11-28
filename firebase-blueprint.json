@@ -88,7 +88,7 @@
         },
         "messageCount": {
           "type": "integer",
-          "description": "Number of persisted messages in this chat session (0..500)."
+          "description": "Monotonic count of persisted message writes in this chat session (0..500)."
         },
         "lastMessagePreview": {
           "type": "string",
@@ -277,6 +277,72 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "DailyUsageRecord": {
+      "title": "DailyUsageRecord",
+      "description": "Server-enforced daily per-UID AI feature usage counters keyed by uid and UTC date.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the guest or registered student.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateKey": {
+          "type": "string",
+          "description": "UTC date key in YYYY_M_D format.",
+          "minLength": 6,
+          "maxLength": 16
+        },
+        "explain": {
+          "type": "integer",
+          "description": "Daily Explain requests consumed (0..3 guest, 0..20 Google)."
+        },
+        "solve": {
+          "type": "integer",
+          "description": "Daily Solve requests consumed (0..2 guest, 0..20 Google)."
+        },
+        "notes": {
+          "type": "integer",
+          "description": "Daily Smart Notes requests consumed (0..1 guest, 0..10 Google)."
+        },
+        "quiz": {
+          "type": "integer",
+          "description": "Daily Quiz requests consumed (0..1 guest, 0..10 Google)."
+        },
+        "practice": {
+          "type": "integer",
+          "description": "Daily Adaptive Practice requests consumed (0..2 guest, 0..10 Google)."
+        },
+        "chat": {
+          "type": "integer",
+          "description": "Daily Chat requests consumed (0..3 guest, 0..20 Google)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when today's usage record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when today's usage record was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "dateKey",
+        "explain",
+        "solve",
+        "notes",
+        "quiz",
+        "practice",
+        "chat",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -303,6 +369,12 @@
         "$ref": "#/entities/ConceptMasteryRecord"
       },
       "description": "Adaptive practice mastery metrics across concepts owned by the authenticated user."
+    },
+    "/dailyUsage/{usageId}": {
+      "schema": {
+        "$ref": "#/entities/DailyUsageRecord"
+      },
+      "description": "Daily per-UID AI feature usage counters enforced monotonically in Firestore."
     }
   }
 }

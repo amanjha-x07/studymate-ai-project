@@ -1,3 +1,6 @@
+import { auth } from '../lib/firebase';
+import type { DailyQuotaSummary } from '../types/study';
+
 export const OFFLINE_ERROR_MESSAGE =
   'No internet connection. Please check your internet connection and try again.';
 
@@ -6,6 +9,31 @@ export class NetworkConnectionError extends Error {
     super(message);
     this.name = 'NetworkConnectionError';
   }
+}
+
+export class AuthRequiredError extends Error {
+  constructor(message = 'Please sign in with Google to use StudyMate AI.') {
+    super(message);
+    this.name = 'AuthRequiredError';
+  }
+}
+
+export function isAuthRequiredError(err: unknown): err is AuthRequiredError {
+  return err instanceof AuthRequiredError;
+}
+
+export class QuotaLimitError extends Error {
+  quota?: DailyQuotaSummary;
+
+  constructor(message: string, quota?: DailyQuotaSummary) {
+    super(message);
+    this.name = 'QuotaLimitError';
+    this.quota = quota;
+  }
+}
+
+export function isQuotaLimitError(err: unknown): err is QuotaLimitError {
+  return err instanceof QuotaLimitError;
 }
 
 const RAW_NETWORK_ERROR_PATTERNS = [
@@ -89,6 +117,24 @@ export function isNetworkError(err: unknown): boolean {
   return false;
 }
 
+function containsSensitiveOrRawErrorDetail(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  if (TECHNICAL_PARSE_ERROR_PATTERNS.some((pattern) => lower.includes(pattern))) {
+    return true;
+  }
+  if (
+    /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.test(msg) ||
+    /\busers\/[a-z0-9_-]+/i.test(msg) ||
+    /\bprojects\/[a-z0-9_-]+/i.test(msg) ||
+    /\b(AIza[0-9A-Za-z_-]{10,}|Bearer\s+\S+)/.test(msg) ||
+    /\b(firestore|googleapis\.com|authInfo|providerInfo|stack\b)/i.test(msg) ||
+    (msg.startsWith('{') && msg.endsWith('}'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function formatUserFacingError(err: unknown, fallbackMessage: string): string {
   if (isNetworkError(err)) {
     return OFFLINE_ERROR_MESSAGE;
@@ -99,11 +145,10 @@ export function formatUserFacingError(err: unknown, fallbackMessage: string): st
       return 'The request took too long and timed out. Please try again.';
     }
     const msg = err.message.trim();
-    const lower = msg.toLowerCase();
     if (!msg) {
       return fallbackMessage;
     }
-    if (TECHNICAL_PARSE_ERROR_PATTERNS.some((pattern) => lower.includes(pattern))) {
+    if (containsSensitiveOrRawErrorDetail(msg)) {
       return isOfflineBrowser() ? OFFLINE_ERROR_MESSAGE : fallbackMessage;
     }
     return msg;
@@ -112,7 +157,8 @@ export function formatUserFacingError(err: unknown, fallbackMessage: string): st
   return fallbackMessage;
 }
 
-export async function postApiJson<T>(
+async function requestApiJson<T>(
+  method: 'GET' | 'POST',
   url: string,
   body: unknown,
   fallbackError: string
@@ -121,24 +167,53 @@ export async function postApiJson<T>(
     throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
   }
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeoutId =
-    controller !== null
-      ? setTimeout(() => {
-          controller.abort();
-        }, REQUEST_TIMEOUT_MS)
-      : null;
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new AuthRequiredError('Please refresh or sign in with Google to use StudyMate AI.');
+  }
+
+  let idToken: string;
+  try {
+    idToken = await currentUser.getIdToken();
+  } catch (err: unknown) {
+    if (isNetworkError(err)) {
+      throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
+    }
+    throw new AuthRequiredError('Please refresh or sign in with Google to use StudyMate AI.');
+  }
+
+  const sendRequest = async (token: string): Promise<Response> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller !== null
+        ? setTimeout(() => {
+            controller.abort();
+          }, REQUEST_TIMEOUT_MS)
+        : null;
+
+    try {
+      return await fetch(url, {
+        method,
+        headers: {
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+          Authorization: `Bearer ${token}`,
+        },
+        ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+    }
+  };
 
   let response: Response;
   try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
+    response = await sendRequest(idToken);
+    if (response.status === 401) {
+      const refreshedToken = await currentUser.getIdToken(true);
+      response = await sendRequest(refreshedToken);
+    }
   } catch (err: unknown) {
-    if (timeoutId !== null) clearTimeout(timeoutId);
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('The request took too long and timed out. Please try again.');
     }
@@ -148,11 +223,9 @@ export async function postApiJson<T>(
     throw new Error(formatUserFacingError(err, fallbackError));
   }
 
-  if (timeoutId !== null) clearTimeout(timeoutId);
-
-  let payload: (T & { error?: string }) | null = null;
+  let payload: (T & { error?: string; quota?: DailyQuotaSummary }) | null = null;
   try {
-    payload = (await response.json()) as T & { error?: string };
+    payload = (await response.json()) as T & { error?: string; quota?: DailyQuotaSummary };
   } catch {
     payload = null;
   }
@@ -160,6 +233,17 @@ export async function postApiJson<T>(
   if (!response.ok) {
     if (response.status === 0 || isOfflineBrowser()) {
       throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new AuthRequiredError(
+        payload?.error || 'Please sign in with Google to use StudyMate AI.'
+      );
+    }
+    if (response.status === 429) {
+      throw new QuotaLimitError(
+        payload?.error || 'Daily or burst usage limit reached. Please try again shortly.',
+        payload?.quota
+      );
     }
     throw new Error(
       payload?.error || `${fallbackError} (status ${response.status}). Please try again.`
@@ -174,4 +258,16 @@ export async function postApiJson<T>(
   }
 
   return payload;
+}
+
+export async function getApiJson<T>(url: string, fallbackError: string): Promise<T> {
+  return requestApiJson<T>('GET', url, undefined, fallbackError);
+}
+
+export async function postApiJson<T>(
+  url: string,
+  body: unknown,
+  fallbackError: string
+): Promise<T> {
+  return requestApiJson<T>('POST', url, body, fallbackError);
 }

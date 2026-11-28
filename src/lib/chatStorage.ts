@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   query,
@@ -22,6 +23,7 @@ import type {
   StudyFeature,
 } from '../types/study';
 import { detectStudyIntent } from '../utils/intentRouter';
+import { parseLearningModeParam } from '../utils/studyValidation';
 import { db, handleFirestoreError, OperationType } from './firebase';
 
 // Validation Synchronicity constants matching firebase-blueprint.json & firestore.rules
@@ -99,6 +101,10 @@ function sanitizeOptionalText(value: string | undefined, maxLength: number): str
   return value.trim().slice(0, maxLength);
 }
 
+function sanitizeLearningMode(mode: unknown): LearningModeId {
+  return parseLearningModeParam(mode) ?? 'new';
+}
+
 function assertValidId(id: string, label: string): string {
   if (
     !id ||
@@ -168,6 +174,7 @@ export async function ensureUserProfile(
   }
 
   const safeLang = sanitizeText(preferredLanguage, FIREBASE_LIMITS.maxLanguageLength, 'auto');
+  const safeMode = sanitizeLearningMode(preferredMode);
 
   if (!existingSnap.exists()) {
     try {
@@ -177,7 +184,7 @@ export async function ensureUserProfile(
         displayName,
         email,
         preferredLanguage: safeLang,
-        preferredMode,
+        preferredMode: safeMode,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -191,7 +198,7 @@ export async function ensureUserProfile(
         displayName,
         email,
         preferredLanguage: safeLang,
-        preferredMode,
+        preferredMode: safeMode,
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
@@ -223,7 +230,7 @@ export function subscribeUserChats(
           ownerId: String(data.ownerId ?? safeUid),
           title: String(data.title ?? 'Untitled Chat'),
           language: (data.language ?? 'en') as LanguageCode,
-          learningMode: (data.learningMode ?? 'new') as LearningModeId,
+          learningMode: sanitizeLearningMode(data.learningMode),
           messageCount: Number(data.messageCount ?? 0),
           lastMessagePreview: String(data.lastMessagePreview ?? ''),
           createdAtMs: timestampToMs(data.createdAt),
@@ -333,8 +340,16 @@ export async function createChatWithMessages(params: {
   const chatId = generateSafeDocId('chat');
   const chatPath = `users/${safeUid}/chats/${chatId}`;
 
+  if (
+    params.messages.length === 0 ||
+    params.messages.length > FIREBASE_LIMITS.maxMessagesPerChat
+  ) {
+    throw new Error('This chat exceeds the maximum saved message limit. Please start a New Chat.');
+  }
+
   const safeTitle = sanitizeText(params.title, FIREBASE_LIMITS.maxChatTitle, 'New Study Chat');
   const safeLang = sanitizeText(params.language, FIREBASE_LIMITS.maxLanguageLength, 'auto');
+  const safeMode = sanitizeLearningMode(params.learningMode);
   const lastMsg = params.messages[params.messages.length - 1];
   const lastPreview = sanitizeOptionalText(
     lastMsg ? lastMsg.text.replace(/\s+/g, ' ') : '',
@@ -349,8 +364,8 @@ export async function createChatWithMessages(params: {
       ownerId: safeUid,
       title: safeTitle,
       language: safeLang,
-      learningMode: params.learningMode,
-      messageCount: Math.min(params.messages.length, FIREBASE_LIMITS.maxMessagesPerChat),
+      learningMode: safeMode,
+      messageCount: params.messages.length,
       lastMessagePreview: lastPreview,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -429,10 +444,11 @@ export async function appendMessageToChat(params: {
     const msgRef = doc(db, 'users', safeUid, 'chats', safeChatId, 'messages', msgId);
 
     const safeLang = sanitizeText(params.language, FIREBASE_LIMITS.maxLanguageLength, 'auto');
+    const safeMode = sanitizeLearningMode(params.learningMode);
     const chatUpdates: Record<string, unknown> = {
       language: safeLang,
-      learningMode: params.learningMode,
-      messageCount: params.nextMessageCount,
+      learningMode: safeMode,
+      messageCount: increment(1),
       lastMessagePreview: safePreview,
       updatedAt: serverTimestamp(),
     };
@@ -480,10 +496,6 @@ export async function replaceUserMessageAndTruncateInChat(params: {
 }): Promise<string> {
   const safeUid = assertValidId(params.uid, 'user');
   const safeChatId = assertValidId(params.chatId, 'chat');
-  const nextCount = Math.max(
-    1,
-    Math.min(FIREBASE_LIMITS.maxMessagesPerChat, params.editedIndex + 1)
-  );
   const newMsgId = generateSafeDocId('msg');
   const msgPath = `users/${safeUid}/chats/${safeChatId}/messages/${newMsgId}`;
 
@@ -497,6 +509,7 @@ export async function replaceUserMessageAndTruncateInChat(params: {
     FIREBASE_LIMITS.maxPreviewLength
   );
   const safeLang = sanitizeText(params.language, FIREBASE_LIMITS.maxLanguageLength, 'auto');
+  const safeMode = sanitizeLearningMode(params.learningMode);
 
   try {
     let deleteIds = params.replacedMessageIds.filter(
@@ -536,8 +549,8 @@ export async function replaceUserMessageAndTruncateInChat(params: {
 
     batch.update(chatRef, {
       language: safeLang,
-      learningMode: params.learningMode,
-      messageCount: nextCount,
+      learningMode: safeMode,
+      messageCount: increment(1),
       lastMessagePreview: safePreview,
       updatedAt: serverTimestamp(),
     });

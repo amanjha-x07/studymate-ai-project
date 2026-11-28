@@ -137,11 +137,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <ul className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm text-slate-700">
             <li className="flex items-start gap-2.5">
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" aria-hidden="true" />
-              <span>Save and reopen your conversations anytime</span>
+              <span>Save your conversations and Adaptive Practice mastery across visits</span>
             </li>
             <li className="flex items-start gap-2.5">
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" aria-hidden="true" />
-              <span>Rename or delete chats in your personal history menu</span>
+              <span>Unlock photo problem solving and higher daily study limits (up to 20/day)</span>
             </li>
             <li className="flex items-start gap-2.5">
               <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-violet-600" aria-hidden="true" />
@@ -150,9 +150,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </ul>
 
           {hasGuestChatMessages && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-amber-950">
-              Your current guest conversation is temporary and will not transfer automatically. New
-              conversations you start after signing in are saved to your account.
+            <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-blue-950">
+              Your current guest session conversation and Adaptive Practice progress will be kept
+              and saved to your Google account.
             </div>
           )}
 

@@ -1,6 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
@@ -19,57 +19,51 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
+export interface SanitizedFirestoreError extends Error {
+  code?: string;
+}
+
+function getSafeFirestoreCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const raw = String((error as { code?: unknown }).code || '').trim();
+    if (raw && /^[a-z0-9/_-]+$/i.test(raw)) {
+      return raw.slice(0, 64);
+    }
+  }
+  return undefined;
+}
+
+function mapFirestoreUserMessage(code?: string): string {
+  const normalized = (code || '').toLowerCase();
+  if (normalized === 'unavailable' || normalized === 'network-request-failed') {
+    return 'Cloud storage is temporarily unavailable. Please check your connection and try again.';
+  }
+  if (normalized === 'permission-denied' || normalized === 'unauthenticated') {
+    return 'Unable to access saved study data. Please sign in with a verified Google account and try again.';
+  }
+  if (normalized === 'resource-exhausted') {
+    return 'Cloud storage request limit reached. Please try again later.';
+  }
+  if (normalized === 'not-found') {
+    return 'The requested saved study item could not be found.';
+  }
+  return 'Unable to sync your study data right now. Please try again.';
 }
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  _path: string | null
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
+  const code = getSafeFirestoreCode(error);
+  console.error('Firestore operation failed:', {
     operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
+    ...(code ? { code } : {}),
+  });
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+  const wrapped: SanitizedFirestoreError = new Error(mapFirestoreUserMessage(code));
+  if (code) {
+    wrapped.code = code;
   }
+  throw wrapped;
 }
-
-void testConnection();
