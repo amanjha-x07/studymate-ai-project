@@ -573,9 +573,35 @@ export const AuthProvider: React.FC<{
     if (deletionGuardActiveRef.current || isAccountDeletionInProgress()) {
       return false;
     }
-    if (auth.currentUser) {
+
+    const current = auth.currentUser;
+    if (current?.isAnonymous) {
+      setUser(current);
+      setAuthSnapshot(toAuthSnapshot(current));
+      setAuthReady(true);
       return true;
     }
+
+    // Keep a valid verified account. Replace only an unverified non-guest
+    // session when the user explicitly continues with typed Guest Mode use.
+    if (current && current.emailVerified) {
+      return true;
+    }
+
+    if (current) {
+      try {
+        await signOut(auth);
+        activeUidRef.current = null;
+        setProfileReady(false);
+        setUser(null);
+        setAuthSnapshot(null);
+      } catch (err: unknown) {
+        const code = getFirebaseAuthErrorCode(err);
+        console.error('Could not switch to guest session.', code ? { code } : undefined);
+        return false;
+      }
+    }
+
     anonInitAttemptedRef.current = true;
     return startAnonymousSession();
   }, [startAnonymousSession]);
