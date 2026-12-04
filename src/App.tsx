@@ -962,7 +962,7 @@ function StudyWorkspace({
         }
       }
     },
-    [language, learningMode, user, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
+    [language, learningMode, user, isGuest, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
   );
 
   const submitPrompt = useCallback(
@@ -978,7 +978,7 @@ function StudyWorkspace({
       if (!trimmed && !image) return;
 
       if (!authReady) return;
-      if (!user) {
+      if (!user || (!isGuest && !isGoogleUser && !image)) {
         const guestStarted = await ensureGuestSession();
         if (!guestStarted) {
           setComposerError('Unable to start your session. Please check your connection or sign in with Google.');
