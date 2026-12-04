@@ -9,13 +9,16 @@ import React, {
 import type { FirebaseError } from 'firebase/app';
 import {
   deleteUser,
+  getRedirectResult,
   GoogleAuthProvider,
   linkWithPopup,
+  linkWithRedirect,
   onAuthStateChanged,
   reauthenticateWithPopup,
   signInAnonymously,
   signInWithCredential,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -37,6 +40,13 @@ import {
 import { clearGuestConceptMastery } from '../lib/adaptiveEngine';
 import { ensureUserProfile } from '../lib/chatStorage';
 import { auth, googleProvider } from '../lib/firebase';
+import {
+  clearPendingGoogleRedirectSnapshot,
+  getFirebaseAuthErrorCode,
+  isEmbeddedIframe,
+  isLinkConflictErrorCode,
+  resolveGoogleRedirectOutcome,
+} from '../lib/googleAuthRedirect';
 import {
   formatUserFacingError,
   isNetworkError,
@@ -66,6 +76,7 @@ interface AuthContextValue {
   authReady: boolean;
   authBusy: boolean;
   authError: string | null;
+  redirectAuthErrorPending: boolean;
   profileReady: boolean;
   accountDeletionStatus: AccountDeletionStatus;
   accountDeletionError: string | null;
@@ -75,6 +86,7 @@ interface AuthContextValue {
   signOutUser: () => Promise<boolean>;
   deleteGoogleAccount: () => Promise<AccountDeletionOutcome>;
   clearAuthError: () => void;
+  consumeRedirectAuthErrorPending: () => void;
   clearAccountDeletionError: () => void;
 }
 
@@ -92,26 +104,40 @@ function toAuthSnapshot(firebaseUser: User | null): AuthSnapshot | null {
   };
 }
 
-function getFirebaseErrorCode(err: unknown): string {
-  if (err && typeof err === 'object' && 'code' in err) {
-    return String((err as { code?: unknown }).code || '');
-  }
-  return '';
-}
-
 function formatAuthError(
   err: unknown,
   fallbackMessage = 'Unable to sign in right now. Please try again.'
 ): string {
-  const code = getFirebaseErrorCode(err);
+  const code = getFirebaseAuthErrorCode(err);
   if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
     return 'Sign-in window was closed before completing. You can try again or continue in Guest Mode.';
+  }
+  if (code === 'auth/redirect-cancelled-by-user') {
+    return 'Google sign-in was cancelled before completing. You can try again or continue in Guest Mode.';
+  }
+  if (code === 'auth/redirect-operation-pending') {
+    return 'A Google sign-in attempt is already in progress. Please wait a moment and try again.';
   }
   if (code === 'auth/popup-blocked') {
     return 'Your browser blocked the sign-in popup. Please allow popups for this site and try again.';
   }
   if (code === 'auth/unauthorized-domain') {
     return 'This domain is not yet authorized in Firebase Authentication settings.';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'Google sign-in is not supported in this browser environment. Please open StudyMate AI in a standard browser tab or continue in Guest Mode.';
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    return 'An account already exists with this email using a different sign-in method.';
+  }
+  if (code === 'auth/user-disabled') {
+    return 'This Google account has been disabled. You can continue in Guest Mode or try another account.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Too many sign-in attempts. Please wait a moment and try again.';
+  }
+  if (isLinkConflictErrorCode(code)) {
+    return 'That Google account is already linked to an existing account. Please try signing in again.';
   }
   if (code === 'auth/network-request-failed' || isNetworkError(err)) {
     return OFFLINE_ERROR_MESSAGE;
@@ -185,6 +211,7 @@ export const AuthProvider: React.FC<{
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [redirectAuthErrorPending, setRedirectAuthErrorPending] = useState(false);
   const [profileReady, setProfileReady] = useState(false);
   const [accountDeletionStatus, setAccountDeletionStatus] =
     useState<AccountDeletionStatus>('idle');
@@ -193,8 +220,16 @@ export const AuthProvider: React.FC<{
 
   const anonInitAttemptedRef = useRef(false);
   const anonInitInFlightRef = useRef<Promise<boolean> | null>(null);
+  const redirectResolvedRef = useRef(false);
   const deletionGuardActiveRef = useRef(false);
   const activeUidRef = useRef<string | null>(null);
+  const latestLanguageRef = useRef<LanguageCode>(language);
+  const latestLearningModeRef = useRef<LearningModeId>(learningMode);
+
+  useEffect(() => {
+    latestLanguageRef.current = language;
+    latestLearningModeRef.current = learningMode;
+  }, [language, learningMode]);
 
   const isGuest = Boolean(authSnapshot?.isAnonymous);
   const isGoogleUser = Boolean(
@@ -231,7 +266,7 @@ export const AuthProvider: React.FC<{
         return true;
       })
       .catch((err: unknown) => {
-        const code = getFirebaseErrorCode(err);
+        const code = getFirebaseAuthErrorCode(err);
         console.error('Anonymous guest sign-in failed.', code ? { code } : undefined);
         setUser(null);
         setAuthSnapshot(null);
@@ -328,36 +363,47 @@ export const AuthProvider: React.FC<{
 
   useEffect(() => {
     let mounted = true;
+    redirectResolvedRef.current = false;
+
+    const applySignedInUserState = (firebaseUser: User, markAuthReady: boolean) => {
+      if (hasAccountFullyDeleted(firebaseUser.uid)) {
+        activeUidRef.current = null;
+        deletionGuardActiveRef.current = true;
+        setProfileReady(false);
+        setUser(null);
+        setAuthSnapshot(null);
+        if (markAuthReady) {
+          setAuthReady(true);
+        }
+        anonInitAttemptedRef.current = false;
+        void signOut(auth).catch(() => undefined);
+        return false;
+      }
+
+      activeUidRef.current = firebaseUser.uid;
+      setUser(firebaseUser);
+      setAuthSnapshot(toAuthSnapshot(firebaseUser));
+      if (markAuthReady) {
+        setAuthReady(true);
+      }
+      syncDeletionStateForUid(firebaseUser.uid);
+
+      if (
+        firebaseUser.isAnonymous ||
+        !firebaseUser.emailVerified ||
+        deletionGuardActiveRef.current ||
+        isAccountWriteBlocked(firebaseUser.uid)
+      ) {
+        setProfileReady(false);
+      }
+      return true;
+    };
+
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!mounted) return;
 
       if (firebaseUser) {
-        if (hasAccountFullyDeleted(firebaseUser.uid)) {
-          activeUidRef.current = null;
-          deletionGuardActiveRef.current = true;
-          setProfileReady(false);
-          setUser(null);
-          setAuthSnapshot(null);
-          setAuthReady(true);
-          anonInitAttemptedRef.current = false;
-          void signOut(auth).catch(() => undefined);
-          return;
-        }
-
-        activeUidRef.current = firebaseUser.uid;
-        setUser(firebaseUser);
-        setAuthSnapshot(toAuthSnapshot(firebaseUser));
-        setAuthReady(true);
-        syncDeletionStateForUid(firebaseUser.uid);
-
-        if (
-          firebaseUser.isAnonymous ||
-          !firebaseUser.emailVerified ||
-          deletionGuardActiveRef.current ||
-          isAccountWriteBlocked(firebaseUser.uid)
-        ) {
-          setProfileReady(false);
-        }
+        applySignedInUserState(firebaseUser, redirectResolvedRef.current);
         return;
       }
 
@@ -366,6 +412,10 @@ export const AuthProvider: React.FC<{
         deletionGuardActiveRef.current = false;
       }
       setProfileReady(false);
+
+      if (!redirectResolvedRef.current) {
+        return;
+      }
 
       if (!anonInitAttemptedRef.current) {
         anonInitAttemptedRef.current = true;
@@ -376,6 +426,96 @@ export const AuthProvider: React.FC<{
         setAuthReady(true);
       }
     });
+
+    void (async () => {
+      const outcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: () => getRedirectResult(auth),
+        getCredentialFromError: (err) =>
+          GoogleAuthProvider.credentialFromError(err as FirebaseError),
+        signInWithCredential: (credential) => signInWithCredential(auth, credential),
+        fallbackSignInWithRedirect: () => signInWithRedirect(auth, googleProvider),
+        refreshIdToken: async (u) => {
+          await u.getIdToken(true).catch(() => undefined);
+        },
+      });
+
+      if (!mounted) return;
+
+      if (outcome.status === 'redirecting') {
+        return;
+      }
+
+      redirectResolvedRef.current = true;
+
+      if (outcome.status === 'signed-in') {
+        setAuthError(null);
+        setRedirectAuthErrorPending(false);
+        const allowed = applySignedInUserState(outcome.user, true);
+        if (!allowed) {
+          return;
+        }
+        try {
+          await completeGoogleSignInWithGuard({
+            resultUser: outcome.user,
+            prefLang: latestLanguageRef.current,
+            prefMode: latestLearningModeRef.current,
+            isDeletionGuardActive: () =>
+              deletionGuardActiveRef.current || isAccountDeletionInProgress(),
+            syncDeletionState: syncDeletionStateForUid,
+            ensureProfile: (u, lang, mode) => ensureUserProfile(u as User, lang, mode),
+            onProfileReady: () => {
+              if (mounted) setProfileReady(true);
+            },
+            onBlocked: () => {
+              if (mounted) {
+                setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE);
+                setRedirectAuthErrorPending(true);
+              }
+            },
+          });
+        } catch (err: unknown) {
+          if (!mounted) return;
+          if (err instanceof AccountDeletionBlockedError) {
+            syncDeletionStateForUid(outcome.user.uid);
+            setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE);
+            setRedirectAuthErrorPending(true);
+          } else {
+            const code = getFirebaseAuthErrorCode(err);
+            console.error('Failed to sync profile after redirect sign-in.', code ? { code } : undefined);
+            setAuthError('Signed in, but could not sync your profile with Firestore.');
+          }
+        }
+        return;
+      }
+
+      if (outcome.status === 'error') {
+        if (outcome.error instanceof AccountDeletionBlockedError) {
+          const blockedUid = auth.currentUser?.uid ?? activeUidRef.current;
+          if (blockedUid) {
+            syncDeletionStateForUid(blockedUid);
+          }
+          setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE);
+        } else {
+          setAuthError(formatAuthError(outcome.error));
+        }
+        setRedirectAuthErrorPending(true);
+      }
+
+      const settledUser = auth.currentUser;
+      if (settledUser) {
+        applySignedInUserState(settledUser, true);
+        return;
+      }
+
+      if (!anonInitAttemptedRef.current) {
+        anonInitAttemptedRef.current = true;
+        void startAnonymousSession();
+      } else if (!anonInitInFlightRef.current) {
+        setUser(null);
+        setAuthSnapshot(null);
+        setAuthReady(true);
+      }
+    })();
 
     return () => {
       mounted = false;
@@ -408,7 +548,7 @@ export const AuthProvider: React.FC<{
         if (err instanceof AccountDeletionBlockedError || deletionGuardActiveRef.current) {
           return;
         }
-        const code = getFirebaseErrorCode(err);
+        const code = getFirebaseAuthErrorCode(err);
         console.error('Failed to sync user profile.', code ? { code } : undefined);
         if (!cancelled) {
           setAuthError('Signed in, but could not sync your profile with Firestore.');
@@ -453,6 +593,28 @@ export const AuthProvider: React.FC<{
 
       setAuthBusy(true);
       setAuthError(null);
+      setRedirectAuthErrorPending(false);
+
+      // Standard mobile & desktop browser flow: full-page redirect (no popup blockers).
+      // Cross-origin embedded iframes (e.g., AI Studio preview) block accounts.google.com
+      // via X-Frame-Options, so popup auth is retained exclusively inside embedded iframes.
+      if (!isEmbeddedIframe()) {
+        try {
+          const current = auth.currentUser;
+          if (current && current.isAnonymous) {
+            await linkWithRedirect(current, googleProvider);
+          } else {
+            await signInWithRedirect(auth, googleProvider);
+          }
+          return true;
+        } catch (err: unknown) {
+          clearPendingGoogleRedirectSnapshot();
+          setAuthError(formatAuthError(err));
+          setAuthBusy(false);
+          return false;
+        }
+      }
+
       try {
         const current = auth.currentUser;
         let resultUser: User;
@@ -462,12 +624,8 @@ export const AuthProvider: React.FC<{
             const linked = await linkWithPopup(current, googleProvider);
             resultUser = linked.user;
           } catch (linkErr: unknown) {
-            const code = getFirebaseErrorCode(linkErr);
-            if (
-              code === 'auth/credential-already-in-use' ||
-              code === 'auth/email-already-in-use' ||
-              code === 'auth/provider-already-linked'
-            ) {
+            const code = getFirebaseAuthErrorCode(linkErr);
+            if (isLinkConflictErrorCode(code)) {
               const credential = GoogleAuthProvider.credentialFromError(linkErr as FirebaseError);
               if (credential) {
                 const switched = await signInWithCredential(auth, credential);
@@ -484,6 +642,8 @@ export const AuthProvider: React.FC<{
           const result = await signInWithPopup(auth, googleProvider);
           resultUser = result.user;
         }
+
+        clearPendingGoogleRedirectSnapshot();
 
         // Force token refresh so claims reflect upgraded Google provider immediately
         await resultUser.getIdToken(true).catch(() => undefined);
@@ -504,6 +664,7 @@ export const AuthProvider: React.FC<{
           onBlocked: () => setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE),
         });
       } catch (err: unknown) {
+        clearPendingGoogleRedirectSnapshot();
         if (err instanceof AccountDeletionBlockedError) {
           const blockedUid = auth.currentUser?.uid ?? activeUidRef.current;
           if (blockedUid) {
@@ -533,6 +694,7 @@ export const AuthProvider: React.FC<{
       setUser(null);
       setAuthSnapshot(null);
       clearGuestConceptMastery();
+      clearPendingGoogleRedirectSnapshot();
       if (
         activeUid &&
         !hasAccountFullyDeleted(activeUid) &&
@@ -646,7 +808,13 @@ export const AuthProvider: React.FC<{
     return outcome;
   }, [user, isGoogleUser]);
 
-  const clearAuthError = useCallback(() => setAuthError(null), []);
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+    setRedirectAuthErrorPending(false);
+  }, []);
+  const consumeRedirectAuthErrorPending = useCallback(() => {
+    setRedirectAuthErrorPending(false);
+  }, []);
   const clearAccountDeletionError = useCallback(() => {
     const activeUid = auth.currentUser?.uid ?? user?.uid ?? null;
     if (
@@ -668,6 +836,7 @@ export const AuthProvider: React.FC<{
         authReady,
         authBusy,
         authError,
+        redirectAuthErrorPending,
         profileReady,
         accountDeletionStatus,
         accountDeletionError,
@@ -677,6 +846,7 @@ export const AuthProvider: React.FC<{
         signOutUser,
         deleteGoogleAccount,
         clearAuthError,
+        consumeRedirectAuthErrorPending,
         clearAccountDeletionError,
       }}
     >

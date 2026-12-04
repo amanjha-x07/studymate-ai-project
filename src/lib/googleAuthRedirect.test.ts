@@ -1,0 +1,406 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AuthCredential } from 'firebase/auth';
+import { createInitialConceptPerformance } from './adaptiveEngine.ts';
+import {
+  clearPendingGoogleRedirectSnapshot,
+  isEmbeddedIframe,
+  loadPendingGoogleRedirectSnapshot,
+  PENDING_GOOGLE_REDIRECT_STORAGE_KEY,
+  PENDING_GOOGLE_REDIRECT_TTL_MS,
+  resolveGoogleRedirectOutcome,
+  savePendingGoogleRedirectSnapshot,
+} from './googleAuthRedirect.ts';
+import { classifyAuthTransition } from './sessionCleanup.ts';
+
+interface TestCase {
+  name: string;
+  run: () => void | Promise<void>;
+}
+
+function createMemoryStorage(options?: { failFirstSetItem?: boolean }): Storage {
+  const map = new Map<string, string>();
+  let failOnce = Boolean(options?.failFirstSetItem);
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('QuotaExceededError');
+      }
+      map.set(key, value);
+    },
+  };
+}
+
+const tests: TestCase[] = [
+  {
+    name: 'isEmbeddedIframe returns false for top-level window and null, true inside iframes',
+    run: () => {
+      const topWin = {} as { self: unknown; top: unknown };
+      topWin.self = topWin;
+      topWin.top = topWin;
+      assert.equal(isEmbeddedIframe(topWin as Pick<Window, 'self' | 'top'>), false);
+
+      const parentWin = {};
+      const childWin = { top: parentWin } as { self: unknown; top: unknown };
+      childWin.self = childWin;
+      assert.equal(isEmbeddedIframe(childWin as Pick<Window, 'self' | 'top'>), true);
+
+      const crossOriginWin = {
+        get self() {
+          return this;
+        },
+        get top(): Window {
+          throw new Error('SecurityError: blocked cross-origin frame access');
+        },
+      };
+      assert.equal(isEmbeddedIframe(crossOriginWin as Pick<Window, 'self' | 'top'>), true);
+      assert.equal(isEmbeddedIframe(null), false);
+    },
+  },
+  {
+    name: 'save/load/clear snapshot preserves guest study session & mastery and strips binary image payloads',
+    run: () => {
+      const storage = createMemoryStorage();
+      const record = {
+        ...createInitialConceptPerformance('Calculus', 'Chain Rule'),
+        attempts: 3,
+        correctAttempts: 2,
+      };
+      const saved = savePendingGoogleRedirectSnapshot(
+        {
+          sourceUid: 'anon-123',
+          wasGuest: true,
+          language: 'hi',
+          learningMode: 'step-by-step',
+          modeOverride: 'solve',
+          lastTopicContext: 'Chain Rule',
+          practiceTopic: 'Calculus',
+          practiceTopicDraft: 'Calculus',
+          messages: [
+            {
+              id: 'user-1',
+              role: 'user',
+              text: 'Differentiate sin(2x)',
+              hasImage: true,
+              imageName: 'math.png',
+              imagePreviewUrl: 'data:image/png;base64,AAAA',
+              imageAttachment: {
+                name: 'math.png',
+                mimeType: 'image/png',
+                data: 'AAAA',
+                previewUrl: 'data:image/png;base64,AAAA',
+              },
+              featureKind: 'solve',
+              timestamp: 1000,
+            },
+          ],
+          chatApiHistory: [{ role: 'user', text: 'Differentiate sin(2x)' }],
+          masteryRecords: [record],
+        },
+        storage
+      );
+
+      assert.equal(saved, true);
+      const loaded = loadPendingGoogleRedirectSnapshot(storage);
+      assert.ok(loaded);
+      assert.equal(loaded.wasGuest, true);
+      assert.equal(loaded.sourceUid, 'anon-123');
+      assert.equal(loaded.language, 'hi');
+      assert.equal(loaded.learningMode, 'step-by-step');
+      assert.equal(loaded.practiceTopic, 'Calculus');
+      assert.equal(loaded.messages.length, 1);
+      assert.equal(loaded.messages[0].text, 'Differentiate sin(2x)');
+      assert.equal(loaded.messages[0].imagePreviewUrl, undefined);
+      assert.equal(loaded.messages[0].imageAttachment, undefined);
+      assert.equal(loaded.masteryRecords.length, 1);
+      assert.equal(loaded.masteryRecords[0].attempts, 3);
+
+      clearPendingGoogleRedirectSnapshot(storage);
+      assert.equal(loadPendingGoogleRedirectSnapshot(storage), null);
+    },
+  },
+  {
+    name: 'snapshot falls back to compact format on storage quota error and expires after TTL',
+    run: () => {
+      const storage = createMemoryStorage({ failFirstSetItem: true });
+      const saved = savePendingGoogleRedirectSnapshot(
+        {
+          sourceUid: 'anon-1',
+          wasGuest: true,
+          language: 'auto',
+          learningMode: 'new',
+          modeOverride: 'auto',
+          lastTopicContext: 'Optics',
+          practiceTopic: null,
+          practiceTopicDraft: '',
+          messages: [
+            {
+              id: 'msg-1',
+              role: 'assistant',
+              text: 'Refraction explanation',
+              featureKind: 'explain',
+              timestamp: 2000,
+            },
+          ],
+          chatApiHistory: [{ role: 'model', text: 'Refraction explanation' }],
+          masteryRecords: [],
+          createdAtMs: 10_000,
+        },
+        storage
+      );
+      assert.equal(saved, true);
+      assert.ok(loadPendingGoogleRedirectSnapshot(storage, 10_000 + 60_000));
+
+      // Expired snapshot is discarded and removed
+      assert.equal(
+        loadPendingGoogleRedirectSnapshot(storage, 10_000 + PENDING_GOOGLE_REDIRECT_TTL_MS + 1),
+        null
+      );
+      assert.equal(storage.getItem(PENDING_GOOGLE_REDIRECT_STORAGE_KEY), null);
+
+      // Corrupt JSON is safely discarded
+      storage.setItem(PENDING_GOOGLE_REDIRECT_STORAGE_KEY, '{bad-json');
+      assert.equal(loadPendingGoogleRedirectSnapshot(storage), null);
+      assert.equal(storage.getItem(PENDING_GOOGLE_REDIRECT_STORAGE_KEY), null);
+    },
+  },
+  {
+    name: 'resolveGoogleRedirectOutcome handles no pending redirect cleanly',
+    run: async () => {
+      const outcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: async () => null,
+        getCredentialFromError: () => null,
+        signInWithCredential: async () => {
+          throw new Error('should not be called');
+        },
+        fallbackSignInWithRedirect: async () => {
+          throw new Error('should not be called');
+        },
+        refreshIdToken: async () => undefined,
+        storage: createMemoryStorage(),
+      });
+      assert.deepEqual(outcome, { status: 'none' });
+    },
+  },
+  {
+    name: 'resolveGoogleRedirectOutcome resolves linked/signed-in Google user and refreshes token',
+    run: async () => {
+      let refreshed = false;
+      const fakeUser = { uid: 'google-uid-1', isAnonymous: false };
+      const outcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: async () => ({ user: fakeUser }),
+        getCredentialFromError: () => null,
+        signInWithCredential: async () => {
+          throw new Error('should not be called');
+        },
+        fallbackSignInWithRedirect: async () => {
+          throw new Error('should not be called');
+        },
+        refreshIdToken: async (u) => {
+          assert.equal(u.uid, 'google-uid-1');
+          refreshed = true;
+        },
+        storage: createMemoryStorage(),
+      });
+      assert.equal(refreshed, true);
+      assert.deepEqual(outcome, {
+        status: 'signed-in',
+        user: fakeUser,
+        switchedFromGuestLink: false,
+      });
+    },
+  },
+  {
+    name: 'resolveGoogleRedirectOutcome handles auth/credential-already-in-use by switching with signInWithCredential',
+    run: async () => {
+      const fakeCred = { providerId: 'google.com' } as AuthCredential;
+      const existingGoogleUser = { uid: 'existing-google-uid', isAnonymous: false };
+      let refreshedUid = '';
+      let fallbackCalled = false;
+
+      const outcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: async () => {
+          throw { code: 'auth/credential-already-in-use' };
+        },
+        getCredentialFromError: () => fakeCred,
+        signInWithCredential: async (cred) => {
+          assert.equal(cred, fakeCred);
+          return { user: existingGoogleUser };
+        },
+        fallbackSignInWithRedirect: async () => {
+          fallbackCalled = true;
+        },
+        refreshIdToken: async (u) => {
+          refreshedUid = u.uid;
+        },
+        storage: createMemoryStorage(),
+      });
+
+      assert.equal(fallbackCalled, false);
+      assert.equal(refreshedUid, 'existing-google-uid');
+      assert.deepEqual(outcome, {
+        status: 'signed-in',
+        user: existingGoogleUser,
+        switchedFromGuestLink: true,
+      });
+
+      // Transition classifier preserves guest upgrade session so messages & mastery migrate non-destructively
+      assert.equal(
+        classifyAuthTransition({
+          prevUid: 'anon-123',
+          currentUid: existingGoogleUser.uid,
+          wasGoogle: false,
+          isGoogleUser: true,
+          hasPendingGuestMigration: true,
+          deletionBlocking: false,
+        }),
+        'guest-upgrade'
+      );
+    },
+  },
+  {
+    name: 'resolveGoogleRedirectOutcome performs single-shot signInWithRedirect fallback only once when credential is missing',
+    run: async () => {
+      const storage = createMemoryStorage();
+      let redirectCalls = 0;
+
+      const firstOutcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: async () => {
+          throw { code: 'auth/email-already-in-use' };
+        },
+        getCredentialFromError: () => null,
+        signInWithCredential: async () => {
+          throw new Error('should not run without credential');
+        },
+        fallbackSignInWithRedirect: async () => {
+          redirectCalls += 1;
+        },
+        refreshIdToken: async () => undefined,
+        storage,
+        nowMs: 50_000,
+      });
+      assert.equal(redirectCalls, 1);
+      assert.deepEqual(firstOutcome, { status: 'redirecting' });
+
+      // Second attempt on the same pending fallback must NOT trigger an infinite redirect loop
+      const secondOutcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: async () => {
+          throw { code: 'auth/email-already-in-use' };
+        },
+        getCredentialFromError: () => null,
+        signInWithCredential: async () => {
+          throw new Error('should not run without credential');
+        },
+        fallbackSignInWithRedirect: async () => {
+          redirectCalls += 1;
+        },
+        refreshIdToken: async () => undefined,
+        storage,
+        nowMs: 51_000,
+      });
+      assert.equal(redirectCalls, 1);
+      assert.equal(secondOutcome.status, 'error');
+    },
+  },
+  {
+    name: 'resolveGoogleRedirectOutcome surfaces auth/unauthorized-domain and cancellation errors',
+    run: async () => {
+      for (const code of ['auth/unauthorized-domain', 'auth/redirect-cancelled-by-user']) {
+        const outcome = await resolveGoogleRedirectOutcome({
+          getRedirectResult: async () => {
+            throw { code };
+          },
+          getCredentialFromError: () => null,
+          signInWithCredential: async () => {
+            throw new Error('unexpected');
+          },
+          fallbackSignInWithRedirect: async () => {
+            throw new Error('unexpected');
+          },
+          refreshIdToken: async () => undefined,
+          storage: createMemoryStorage(),
+        });
+        assert.equal(outcome.status, 'error');
+        if (outcome.status === 'error') {
+          assert.equal((outcome.error as { code: string }).code, code);
+        }
+      }
+    },
+  },
+  {
+    name: 'source integration check verifies redirect-first auth in AuthContext, AuthModal, and App without popup in top-level flow',
+    run: () => {
+      const authContextSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
+        'utf8'
+      );
+      const authModalSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/components/AuthModal.tsx'),
+        'utf8'
+      );
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+      assert.match(authContextSrc, /linkWithRedirect\(/);
+      assert.match(authContextSrc, /signInWithRedirect\(/);
+      assert.match(authContextSrc, /getRedirectResult\(/);
+      assert.match(authContextSrc, /if \(!isEmbeddedIframe\(\)\)/);
+      assert.match(authContextSrc, /auth\/unauthorized-domain/);
+      assert.match(authContextSrc, /auth\/redirect-cancelled-by-user/);
+
+      // Ensure signInWithPopup / linkWithPopup only exist after the embedded iframe guard
+      const guardIdx = authContextSrc.indexOf('if (!isEmbeddedIframe())');
+      const popupSignInIdx = authContextSrc.indexOf('signInWithPopup(');
+      const popupLinkIdx = authContextSrc.indexOf('linkWithPopup(');
+      assert.ok(guardIdx > 0 && popupSignInIdx > guardIdx && popupLinkIdx > guardIdx);
+
+      // AuthModal keeps Guest Mode and does not auto-clear redirect errors on open
+      assert.match(authModalSrc, /Continue in Guest Mode/);
+      assert.doesNotMatch(
+        authModalSrc,
+        /useEffect\(\(\) => \{\s*if \(isOpen\) \{\s*setMode\(initialMode\);\s*onClearError\(\);/
+      );
+
+      // App saves/restores redirect snapshot and surfaces redirectAuthErrorPending
+      assert.match(appSrc, /loadPendingGoogleRedirectSnapshot/);
+      assert.match(appSrc, /savePendingGoogleRedirectSnapshot/);
+      assert.match(appSrc, /clearPendingGoogleRedirectSnapshot/);
+      assert.match(appSrc, /redirectAuthErrorPending/);
+    },
+  },
+];
+
+let failed = 0;
+for (const testCase of tests) {
+  try {
+    await testCase.run();
+    console.log(`PASS: ${testCase.name}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`FAIL: ${testCase.name}`);
+    console.error(err);
+  }
+}
+
+if (failed > 0) {
+  console.error(`\n${failed} of ${tests.length} Google redirect auth tests failed.`);
+  process.exit(1);
+}
+
+console.log(`\nAll ${tests.length} Google redirect auth tests passed.`);

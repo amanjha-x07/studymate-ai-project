@@ -38,9 +38,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
-      onClearError();
     }
-  }, [isOpen, initialMode, onClearError]);
+  }, [isOpen, initialMode]);
 
   useEffect(() => {
     if (!isOpen) return;

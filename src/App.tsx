@@ -16,6 +16,13 @@ import {
   loadGuestConceptMastery,
   saveGuestConceptMastery,
 } from './lib/adaptiveEngine';
+import {
+  clearPendingGoogleRedirectSnapshot,
+  isEmbeddedIframe,
+  loadPendingGoogleRedirectSnapshot,
+  type PendingGoogleRedirectSnapshot,
+  savePendingGoogleRedirectSnapshot,
+} from './lib/googleAuthRedirect';
 import { classifyAuthTransition, clearTransientUserState } from './lib/sessionCleanup';
 import {
   appendMessageToChat,
@@ -242,6 +249,7 @@ interface PendingRetryAction {
 interface WorkspaceProps {
   language: LanguageCode;
   learningMode: LearningModeId;
+  initialRedirectSnapshot: PendingGoogleRedirectSnapshot | null;
   onLanguageChange: (language: LanguageCode) => void;
   onLearningModeStateChange: (mode: LearningModeId) => void;
 }
@@ -249,6 +257,7 @@ interface WorkspaceProps {
 function StudyWorkspace({
   language,
   learningMode,
+  initialRedirectSnapshot,
   onLanguageChange,
   onLearningModeStateChange,
 }: WorkspaceProps) {
@@ -259,6 +268,7 @@ function StudyWorkspace({
     authReady,
     authBusy,
     authError,
+    redirectAuthErrorPending,
     profileReady,
     accountDeletionStatus,
     accountDeletionError,
@@ -268,6 +278,7 @@ function StudyWorkspace({
     signOutUser,
     deleteGoogleAccount,
     clearAuthError,
+    consumeRedirectAuthErrorPending,
     clearAccountDeletionError,
   } = useAuth();
 
@@ -286,19 +297,31 @@ function StudyWorkspace({
   // Composer state
   const [inputText, setInputText] = useState('');
   const [attachedImage, setAttachedImage] = useState<ImageAttachment | undefined>(undefined);
-  const [modeOverride, setModeOverride] = useState<ComposerMode>('auto');
+  const [modeOverride, setModeOverride] = useState<ComposerMode>(
+    () => initialRedirectSnapshot?.modeOverride ?? 'auto'
+  );
 
   // Conversation & Adaptive Practice state
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [chatApiHistory, setChatApiHistory] = useState<ChatApiMessage[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    () => initialRedirectSnapshot?.messages ?? []
+  );
+  const [chatApiHistory, setChatApiHistory] = useState<ChatApiMessage[]>(
+    () => initialRedirectSnapshot?.chatApiHistory ?? []
+  );
   const [isSending, setIsSending] = useState(false);
   const [sendingFeature, setSendingFeature] = useState<StudyFeature>('chat');
   const [requestError, setRequestError] = useState<string | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const [practiceTopic, setPracticeTopic] = useState<string | null>(null);
-  const [practiceTopicDraft, setPracticeTopicDraft] = useState('');
+  const [practiceTopic, setPracticeTopic] = useState<string | null>(
+    () => initialRedirectSnapshot?.practiceTopic ?? null
+  );
+  const [practiceTopicDraft, setPracticeTopicDraft] = useState<string>(
+    () => initialRedirectSnapshot?.practiceTopicDraft ?? ''
+  );
   const [practiceTopicError, setPracticeTopicError] = useState<string | null>(null);
-  const [lastTopicContext, setLastTopicContext] = useState<string>('');
+  const [lastTopicContext, setLastTopicContext] = useState<string>(
+    () => initialRedirectSnapshot?.lastTopicContext ?? ''
+  );
   const [quotaSummary, setQuotaSummary] = useState<DailyQuotaSummary | null>(null);
 
   // Saved chats state (Firestore when signed in with Google)
@@ -308,9 +331,11 @@ function StudyWorkspace({
   const [loadingSavedChat, setLoadingSavedChat] = useState(false);
 
   // Adaptive Practice concept mastery records
-  const [masteryRecords, setMasteryRecords] = useState<ConceptPerformance[]>(() =>
-    loadGuestConceptMastery()
-  );
+  const [masteryRecords, setMasteryRecords] = useState<ConceptPerformance[]>(() => {
+    const guestStored = loadGuestConceptMastery();
+    if (guestStored.length > 0) return guestStored;
+    return initialRedirectSnapshot?.masteryRecords ?? [];
+  });
 
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const prevUserIdRef = useRef<string | null>(null);
@@ -320,7 +345,19 @@ function StudyWorkspace({
     masteryRecords: ConceptPerformance[];
     language: LanguageCode;
     learningMode: LearningModeId;
-  } | null>(null);
+  } | null>(
+    initialRedirectSnapshot?.wasGuest
+      ? {
+          messages: initialRedirectSnapshot.messages.slice(),
+          masteryRecords: (loadGuestConceptMastery().length > 0
+            ? loadGuestConceptMastery()
+            : initialRedirectSnapshot.masteryRecords
+          ).slice(),
+          language: initialRedirectSnapshot.language,
+          learningMode: initialRedirectSnapshot.learningMode,
+        }
+      : null
+  );
   const lastRetryRef = useRef<PendingRetryAction | null>(null);
   const activeConversationNonceRef = useRef<number>(0);
   const submitLockRef = useRef<boolean>(false);
@@ -359,6 +396,24 @@ function StudyWorkspace({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [mobileSidebarOpen]);
+
+  // Clear one-time redirect snapshot once initial auth state settles; if redirect did not
+  // upgrade to a Google user (e.g. cancelled or errored), drop stale guest migration intent.
+  useEffect(() => {
+    if (!authReady) return;
+    clearPendingGoogleRedirectSnapshot();
+    if (!isGoogleUser) {
+      pendingGuestMigrationRef.current = null;
+    }
+  }, [authReady, isGoogleUser]);
+
+  // Surface OAuth redirect errors (such as unauthorized-domain or cancelled sign-in) visibly
+  useEffect(() => {
+    if (!authReady || !redirectAuthErrorPending) return;
+    consumeRedirectAuthErrorPending();
+    setAuthModalMode('signin');
+    setAuthModalOpen(true);
+  }, [authReady, redirectAuthErrorPending, consumeRedirectAuthErrorPending]);
 
   // Load daily quota summary whenever active Firebase identity or tier changes
   useEffect(() => {
@@ -1415,10 +1470,14 @@ function StudyWorkspace({
     setPracticeTopicError(null);
   }, [lastTopicContext, activeChatTitle, masteryRecords]);
 
-  const handleOpenAuth = useCallback((mode: AuthModalMode) => {
-    setAuthModalMode(mode);
-    setAuthModalOpen(true);
-  }, []);
+  const handleOpenAuth = useCallback(
+    (mode: AuthModalMode) => {
+      clearAuthError();
+      setAuthModalMode(mode);
+      setAuthModalOpen(true);
+    },
+    [clearAuthError]
+  );
 
   const handleContinueWithGoogle = useCallback(async () => {
     if (deletionBlocking) return;
@@ -1433,15 +1492,48 @@ function StudyWorkspace({
       pendingGuestMigrationRef.current = null;
     }
 
+    if (!isEmbeddedIframe()) {
+      savePendingGoogleRedirectSnapshot({
+        sourceUid: user?.uid ?? null,
+        wasGuest: isGuest,
+        language,
+        learningMode,
+        modeOverride,
+        lastTopicContext,
+        practiceTopic,
+        practiceTopicDraft,
+        messages,
+        chatApiHistory,
+        masteryRecords,
+      });
+    }
+
     const ok = await signInWithGoogle(language, learningMode);
     if (ok) {
-      setAccountDeletedNotice(false);
-      setComposerError(null);
-      setAuthModalOpen(false);
+      if (isEmbeddedIframe()) {
+        setAccountDeletedNotice(false);
+        setComposerError(null);
+        setAuthModalOpen(false);
+      }
     } else {
       pendingGuestMigrationRef.current = null;
+      clearPendingGoogleRedirectSnapshot();
     }
-  }, [isGuest, messages, masteryRecords, signInWithGoogle, language, learningMode, deletionBlocking]);
+  }, [
+    deletionBlocking,
+    isGuest,
+    user?.uid,
+    messages,
+    masteryRecords,
+    language,
+    learningMode,
+    modeOverride,
+    lastTopicContext,
+    practiceTopic,
+    practiceTopicDraft,
+    chatApiHistory,
+    signInWithGoogle,
+  ]);
 
   const handleSignOut = useCallback(async () => {
     setMobileSidebarOpen(false);
@@ -1782,7 +1874,10 @@ function StudyWorkspace({
           !isGoogleUser &&
           (messages.length > 0 || masteryRecords.some((r) => r.attempts > 0))
         }
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          clearAuthError();
+          setAuthModalOpen(false);
+        }}
         onContinueWithGoogle={handleContinueWithGoogle}
         onClearError={clearAuthError}
         onOpenPrivacy={() => setPrivacyModalOpen(true)}
@@ -1798,14 +1893,22 @@ function StudyWorkspace({
 }
 
 export default function App() {
-  const [language, setLanguage] = useState<LanguageCode>('auto');
-  const [learningMode, setLearningMode] = useState<LearningModeId>('new');
+  const [initialRedirectSnapshot] = useState<PendingGoogleRedirectSnapshot | null>(() =>
+    loadPendingGoogleRedirectSnapshot()
+  );
+  const [language, setLanguage] = useState<LanguageCode>(
+    () => initialRedirectSnapshot?.language ?? 'auto'
+  );
+  const [learningMode, setLearningMode] = useState<LearningModeId>(
+    () => initialRedirectSnapshot?.learningMode ?? 'new'
+  );
 
   return (
     <AuthProvider language={language} learningMode={learningMode}>
       <StudyWorkspace
         language={language}
         learningMode={learningMode}
+        initialRedirectSnapshot={initialRedirectSnapshot}
         onLanguageChange={setLanguage}
         onLearningModeStateChange={setLearningMode}
       />
