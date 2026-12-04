@@ -962,7 +962,7 @@ function StudyWorkspace({
         }
       }
     },
-    [language, learningMode, user, isGuest, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
+    [language, learningMode, user, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
   );
 
   const submitPrompt = useCallback(
@@ -1176,6 +1176,7 @@ function StudyWorkspace({
       savedChats,
       authReady,
       user,
+      isGuest,
       isGoogleUser,
       profileReady,
       language,
