@@ -53,23 +53,17 @@ service cloud.firestore {
       return uid + '_' + expectedDailyDateKey();
     }
 
+    function dailyUsageTotal(data) {
+      return data.explain + data.solve + data.notes + data.quiz + data.practice + data.chat;
+    }
+
     function isWithinTierDailyLimits(data) {
       return (
         isAnonymousGuest()
-        && data.explain <= 3
-        && data.solve <= 2
-        && data.notes <= 1
-        && data.quiz <= 1
-        && data.practice <= 2
-        && data.chat <= 3
+        && dailyUsageTotal(data) <= 10
       ) || (
         isVerifiedUser()
-        && data.explain <= 20
-        && data.solve <= 20
-        && data.notes <= 10
-        && data.quiz <= 10
-        && data.practice <= 10
-        && data.chat <= 20
+        && dailyUsageTotal(data) <= 25
       );
     }
 
@@ -327,7 +321,11 @@ service cloud.firestore {
           'preferredMode',
           'updatedAt'
         ]);
-      allow delete: if false;
+      allow delete: if isValidId(userId)
+        && isOwner(userId)
+        && resource != null
+        && existing().uid == request.auth.uid
+        && isValidUserProfile(existing(), userId);
 
       // 2. Saved Chat Sessions owned by the user
       match /chats/{chatId} {
@@ -459,7 +457,7 @@ service cloud.firestore {
       }
     }
 
-    // 5. Persistent per-UID daily AI usage counters (strict monotonic +1 per call, no delete/list)
+    // 5. Persistent per-UID unified daily AI usage counters (strict monotonic +1 per call, no delete/list)
     match /dailyUsage/{usageId} {
       allow get: if isValidId(usageId)
         && (isAnonymousGuest() || isVerifiedUser())
@@ -469,7 +467,7 @@ service cloud.firestore {
       allow create: if isValidId(usageId)
         && (isAnonymousGuest() || isVerifiedUser())
         && isValidDailyUsage(incoming(), usageId)
-        && (incoming().explain + incoming().solve + incoming().notes + incoming().quiz + incoming().practice + incoming().chat) == 1
+        && dailyUsageTotal(incoming()) == 1
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(usageId)
@@ -479,6 +477,15 @@ service cloud.firestore {
         && incoming().dateKey == existing().dateKey
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'explain',
+          'solve',
+          'notes',
+          'quiz',
+          'practice',
+          'chat',
+          'updatedAt'
+        ])
         && incoming().explain >= existing().explain
         && incoming().explain <= existing().explain + 1
         && incoming().solve >= existing().solve
@@ -491,8 +498,7 @@ service cloud.firestore {
         && incoming().practice <= existing().practice + 1
         && incoming().chat >= existing().chat
         && incoming().chat <= existing().chat + 1
-        && (incoming().explain + incoming().solve + incoming().notes + incoming().quiz + incoming().practice + incoming().chat)
-          == (existing().explain + existing().solve + existing().notes + existing().quiz + existing().practice + existing().chat) + 1;
+        && dailyUsageTotal(incoming()) == dailyUsageTotal(existing()) + 1;
       allow delete: if false;
     }
   }

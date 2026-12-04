@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,15 +14,20 @@ import {
   solveQuestion,
 } from './server/gemini.ts';
 import {
-  consumeDailyFeatureQuota,
-  type DailyQuotaSummary,
+  type DailyQuotaStore,
   getDailyQuotaSummary,
+  getDefaultQuotaStore,
   QuotaServiceUnavailableError,
+  reserveStudyQuotaSlot,
+  StudyQuotaCoordinator,
+  type StudyQuotaReservation,
 } from './server/studyQuota.ts';
 import {
   type AuthenticatedStudyRequest,
   createStudyApiSecurityMiddleware,
 } from './server/studySecurity.ts';
+import { createStudyProxySafeErrorsMiddleware } from './server/studyProxySafeErrors.ts';
+import { createSecurityHeadersMiddleware } from './server/securityHeaders.ts';
 import type { StudyFeature } from './src/types/study.ts';
 import {
   EXPLAIN_QUIZ_VALIDATION_ERROR,
@@ -51,48 +56,124 @@ function parseStudyBody(
   return parseStudyRequestBody(req.body, { maxTopicLength });
 }
 
-async function reserveStudyQuotaOrRespond(
-  req: Request,
-  res: Response,
-  feature: StudyFeature
-): Promise<DailyQuotaSummary | null> {
-  const authUser = (req as AuthenticatedStudyRequest).authUser;
-  if (!authUser) {
-    res.status(401).json({
-      error: 'Authentication required. Please refresh or sign in with Google to use StudyMate AI.',
-    });
-    return null;
-  }
+export interface StudyHandlers {
+  generateExplanation: typeof generateExplanation;
+  solveQuestion: typeof solveQuestion;
+  generateSmartNotes: typeof generateSmartNotes;
+  generateQuiz: typeof generateQuiz;
+  generateAdaptiveQuestion: typeof generateAdaptiveQuestion;
+  generateChatReply: typeof generateChatReply;
+}
 
-  try {
-    const quotaResult = await consumeDailyFeatureQuota(authUser, feature);
-    if (!quotaResult.allowed) {
-      res.status(429).json({
-        error: quotaResult.errorMessage || 'Daily usage limit reached. Please try again tomorrow.',
-        quota: quotaResult.summary,
+export interface CreateAppOptions {
+  isProd?: boolean;
+  distDir?: string;
+  studyProxySafeErrorsMiddleware?: RequestHandler;
+  studySecurityMiddleware?: RequestHandler;
+  quotaStore?: DailyQuotaStore;
+  quotaNow?: () => Date;
+  quotaCoordinator?: StudyQuotaCoordinator;
+  studyHandlers?: Partial<StudyHandlers>;
+  frameAncestors?: string[];
+}
+
+export async function createApp(options: CreateAppOptions = {}) {
+  const app = express();
+  const isProd = options.isProd ?? process.env.NODE_ENV === 'production';
+  const distDir = options.distDir ?? path.resolve(__dirname, 'dist');
+  const quotaStore = options.quotaStore ?? getDefaultQuotaStore();
+  const quotaNow = options.quotaNow ?? (() => new Date());
+  const quotaCoordinator = options.quotaCoordinator ?? new StudyQuotaCoordinator();
+  const handlers: StudyHandlers = {
+    generateExplanation: options.studyHandlers?.generateExplanation ?? generateExplanation,
+    solveQuestion: options.studyHandlers?.solveQuestion ?? solveQuestion,
+    generateSmartNotes: options.studyHandlers?.generateSmartNotes ?? generateSmartNotes,
+    generateQuiz: options.studyHandlers?.generateQuiz ?? generateQuiz,
+    generateAdaptiveQuestion:
+      options.studyHandlers?.generateAdaptiveQuestion ?? generateAdaptiveQuestion,
+    generateChatReply: options.studyHandlers?.generateChatReply ?? generateChatReply,
+  };
+
+  async function reserveStudyQuotaOrRespond(
+    req: Request,
+    res: Response,
+    feature: StudyFeature
+  ): Promise<StudyQuotaReservation | null> {
+    const authUser = (req as AuthenticatedStudyRequest).authUser;
+    if (!authUser) {
+      res.status(401).json({
+        error: 'Authentication required. Please refresh or sign in with Google to use StudyMate AI.',
       });
       return null;
     }
-    return quotaResult.summary;
-  } catch (err: unknown) {
-    if (err instanceof QuotaServiceUnavailableError) {
-      res.status(err.statusCode).json({ error: err.message });
+
+    try {
+      const reservation = await reserveStudyQuotaSlot(
+        authUser,
+        feature,
+        quotaStore,
+        quotaNow,
+        quotaCoordinator
+      );
+      if (!reservation.allowed) {
+        res.status(429).json({
+          error: reservation.errorMessage || 'Daily usage limit reached. Please try again tomorrow.',
+          quota: reservation.summary,
+        });
+        return null;
+      }
+      return reservation;
+    } catch (err: unknown) {
+      if (err instanceof QuotaServiceUnavailableError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return null;
+      }
+      res.status(503).json({
+        error: 'Usage limit verification is temporarily unavailable. Please try again shortly.',
+      });
       return null;
     }
-    res.status(503).json({
-      error: 'Usage limit verification is temporarily unavailable. Please try again shortly.',
-    });
-    return null;
   }
-}
 
-async function startServer() {
-  const app = express();
-  const port = Number(process.env.PORT) || 3000;
-  const isProd = process.env.NODE_ENV === 'production';
+  async function commitStudyQuotaOrRespond(
+    res: Response,
+    reservation: StudyQuotaReservation
+  ) {
+    try {
+      const commitResult = await reservation.commit();
+      if (!commitResult.allowed) {
+        res.status(429).json({
+          error: commitResult.errorMessage || 'Daily usage limit reached. Please try again tomorrow.',
+          quota: commitResult.summary,
+        });
+        return null;
+      }
+      return commitResult.summary;
+    } catch (err: unknown) {
+      if (err instanceof QuotaServiceUnavailableError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return null;
+      }
+      res.status(503).json({
+        error: 'Usage limit verification is temporarily unavailable. Please try again shortly.',
+      });
+      return null;
+    }
+  }
 
   app.set('trust proxy', 1);
-  app.use('/api/study', createStudyApiSecurityMiddleware());
+  app.disable('x-powered-by');
+  app.use(
+    createSecurityHeadersMiddleware({
+      isProd,
+      frameAncestors: options.frameAncestors,
+    })
+  );
+  app.use(
+    '/api/study',
+    options.studyProxySafeErrorsMiddleware ?? createStudyProxySafeErrorsMiddleware()
+  );
+  app.use('/api/study', options.studySecurityMiddleware ?? createStudyApiSecurityMiddleware());
 
   const textStudyJsonParser = express.json({ limit: '64kb' });
   const mediaStudyJsonParser = express.json({ limit: '10mb' });
@@ -108,7 +189,7 @@ async function startServer() {
       return;
     }
     try {
-      const summary = await getDailyQuotaSummary(authUser);
+      const summary = await getDailyQuotaSummary(authUser, quotaStore, quotaNow);
       res.json(summary);
     } catch (err: unknown) {
       if (err instanceof QuotaServiceUnavailableError) {
@@ -137,18 +218,23 @@ async function startServer() {
       return;
     }
 
-    const quota = await reserveStudyQuotaOrRespond(req, res, 'explain');
-    if (!quota) return;
+    const reservation = await reserveStudyQuotaOrRespond(req, res, 'explain');
+    if (!reservation) return;
 
+    const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
     try {
-      const data = await generateExplanation(
+      const data = await handlers.generateExplanation(
         parsed.topic,
         parsed.language,
         parsed.learningMode,
-        historyResult.data
+        historyResult.data,
+        uid
       );
+      const quota = await commitStudyQuotaOrRespond(res, reservation);
+      if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
+      reservation.release();
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
     }
@@ -208,18 +294,20 @@ async function startServer() {
       return;
     }
 
-    const quota = await reserveStudyQuotaOrRespond(req, res, 'solve');
-    if (!quota) return;
+    const reservation = await reserveStudyQuotaOrRespond(req, res, 'solve');
+    if (!reservation) return;
 
     try {
-      const data = await solveQuestion(
+      const data = await handlers.solveQuestion(
         topic,
         parsedImage ? { mimeType: parsedImage.mimeType, data: parsedImage.data } : undefined,
         language,
         learningMode,
-        historyResult.data
+        historyResult.data,
+        authUser?.uid
       );
       if (!data.isReadable) {
+        reservation.release();
         res.status(422).json({
           error:
             data.errorReason ||
@@ -227,8 +315,11 @@ async function startServer() {
         });
         return;
       }
+      const quota = await commitStudyQuotaOrRespond(res, reservation);
+      if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
+      reservation.release();
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
     }
@@ -250,18 +341,23 @@ async function startServer() {
       return;
     }
 
-    const quota = await reserveStudyQuotaOrRespond(req, res, 'notes');
-    if (!quota) return;
+    const reservation = await reserveStudyQuotaOrRespond(req, res, 'notes');
+    if (!reservation) return;
 
+    const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
     try {
-      const data = await generateSmartNotes(
+      const data = await handlers.generateSmartNotes(
         parsed.topic,
         parsed.language,
         parsed.learningMode,
-        historyResult.data
+        historyResult.data,
+        uid
       );
+      const quota = await commitStudyQuotaOrRespond(res, reservation);
+      if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
+      reservation.release();
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
     }
@@ -283,18 +379,21 @@ async function startServer() {
       return;
     }
 
-    const quota = await reserveStudyQuotaOrRespond(req, res, 'quiz');
-    if (!quota) return;
+    const reservation = await reserveStudyQuotaOrRespond(req, res, 'quiz');
+    if (!reservation) return;
 
     try {
-      const data = await generateQuiz(
+      const data = await handlers.generateQuiz(
         parsed.topic,
         parsed.language,
         parsed.learningMode,
         historyResult.data
       );
+      const quota = await commitStudyQuotaOrRespond(res, reservation);
+      if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
+      reservation.release();
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
     }
@@ -307,13 +406,20 @@ async function startServer() {
       return;
     }
 
-    const quota = await reserveStudyQuotaOrRespond(req, res, 'practice');
-    if (!quota) return;
+    const reservation = await reserveStudyQuotaOrRespond(req, res, 'practice');
+    if (!reservation) return;
 
+    const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
     try {
-      const data = await generateAdaptiveQuestion(parsed.data);
+      const data = await handlers.generateAdaptiveQuestion({
+        ...parsed.data,
+        userId: uid,
+      });
+      const quota = await commitStudyQuotaOrRespond(res, reservation);
+      if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
+      reservation.release();
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
     }
@@ -335,17 +441,20 @@ async function startServer() {
       return;
     }
 
-    const quota = await reserveStudyQuotaOrRespond(req, res, 'chat');
-    if (!quota) return;
+    const reservation = await reserveStudyQuotaOrRespond(req, res, 'chat');
+    if (!reservation) return;
 
     try {
-      const reply = await generateChatReply(
+      const reply = await handlers.generateChatReply(
         parsed.data.messages,
         parsed.data.language,
         parsed.data.learningMode
       );
+      const quota = await commitStudyQuotaOrRespond(res, reservation);
+      if (!quota) return;
       res.json({ reply, quota });
     } catch (err: unknown) {
+      reservation.release();
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
     }
@@ -370,6 +479,11 @@ async function startServer() {
     res.status(500).json({ error: 'An unexpected server error occurred. Please try again.' });
   });
 
+  // Prevent unmatched or wrong-method /api/* requests from falling through to Vite/static SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -378,7 +492,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req: Request, res: Response) => {
       const indexFile = path.join(distDir, 'index.html');
@@ -390,12 +503,35 @@ async function startServer() {
     });
   }
 
+  return app;
+}
+
+export async function startServer() {
+  const port = Number(process.env.PORT) || 3000;
+  const app = await createApp();
+
   app.listen(port, '0.0.0.0', () => {
     console.log(`StudyMate AI server listening on port ${port}`);
   });
 }
 
-startServer().catch((err: unknown) => {
-  console.error('Failed to start StudyMate AI server:', err instanceof Error ? err.name : 'StartupError');
-  process.exit(1);
-});
+function isDirectServerExecution(): boolean {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isDirectServerExecution()) {
+  startServer().catch((err: unknown) => {
+    console.error(
+      'Failed to start StudyMate AI server:',
+      err instanceof Error ? err.name : 'StartupError'
+    );
+    process.exit(1);
+  });
+}

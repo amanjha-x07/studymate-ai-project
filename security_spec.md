@@ -8,6 +8,7 @@
    - Creating a chat or concept mastery record requires `/users/{userId}` to exist (`existsAfter`).
    - Creating a chat message requires the parent `/users/{userId}/chats/{chatId}` to exist after the batch, belong to `request.auth.uid`, and atomically update `updatedAt == request.time`.
 5. **Immutable Audit Fields & Strict Keys**: `uid`, `ownerId`, `chatId`, `conceptKey`, and `createdAt` cannot be modified after creation. Unknown ("ghost") fields and oversized strings/counts/arrays are rejected.
+6. **Owner-Only Profile Deletion & Quota Immutability**: Deleting `/users/{userId}` is restricted to the verified owner (`isOwner(userId)`) whose existing profile document passes ownership (`existing().uid == request.auth.uid`) and `isValidUserProfile` validation, without enabling recursive subcollection deletion. Deleting `/dailyUsage/{usageId}` remains strictly forbidden (`allow delete: if false`).
 
 ## The "Dirty Dozen" Adversarial Payloads (Must All Return PERMISSION_DENIED)
 1. **Unauthenticated Read/Write**: Guest attempts `getDoc('/users/user123/chats/chat1')` or `addDoc('/users/user123/chats', ...)`.

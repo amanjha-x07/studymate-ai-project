@@ -4,7 +4,11 @@ import type { DecodedIdToken } from 'firebase-admin/auth';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createApp } from '../server.ts';
 import {
   type AuthenticatedStudyRequest,
   createFixedWindowRateLimiter,
@@ -13,13 +17,26 @@ import {
   type TokenVerifier,
 } from './studySecurity.ts';
 import {
+  createStudyProxySafeErrorsMiddleware,
+  hasPreviewProxyEnv,
+  isLocalhostHostHeader,
+  isLoopbackSocketAddress,
+  shouldEnableStudyProxySafeErrors,
+  STUDY_PROXY_SAFE_REQUEST_HEADER,
+  STUDY_PROXY_SAFE_RESPONSE_HEADER,
+} from './studyProxySafeErrors.ts';
+import {
+  buildQuotaSummary,
   consumeDailyFeatureQuota,
+  type DailyQuotaStore,
   FirestoreRestQuotaStore,
   getDailyQuotaSummary,
   getUtcDateKey,
-  GUEST_DAILY_LIMITS,
+  GUEST_DAILY_TOTAL_LIMIT,
   QuotaServiceUnavailableError,
-  REGISTERED_DAILY_LIMITS,
+  REGISTERED_DAILY_TOTAL_LIMIT,
+  reserveStudyQuotaSlot,
+  StudyQuotaCoordinator,
 } from './studyQuota.ts';
 import {
   parseAdaptiveRequestBody,
@@ -32,6 +49,10 @@ import {
 import { formatGeminiError } from './gemini.ts';
 import { formatUserFacingError } from '../src/utils/networkError.ts';
 import { handleFirestoreError, OperationType } from '../src/lib/firebase.ts';
+import { SUPPORTED_LANGUAGES } from '../src/types/study.ts';
+import { BottomComposer } from '../src/components/BottomComposer.tsx';
+import { ChatSidebar } from '../src/components/ChatSidebar.tsx';
+import { SettingsModal } from '../src/components/SettingsModal.tsx';
 
 const VALID_1X1_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -683,14 +704,16 @@ const tests: TestCase[] = [
       assert.ok(!firebaseClient.includes('testConnection'));
       assert.ok(!firebaseClient.includes("'test', 'connection'"));
 
-      // 4. Verified user rule excludes anonymous tokens and /dailyUsage enforces tier caps without delete/list
+      // 4. Verified user rule excludes anonymous tokens and /dailyUsage enforces unified tier caps (10 guest, 25 Google) without delete/list
       assert.ok(rules.includes("request.auth.token.firebase.sign_in_provider != 'anonymous'"));
       assert.ok(rules.includes("request.auth.token.firebase.sign_in_provider == 'anonymous'"));
       assert.ok(rules.includes('match /dailyUsage/{usageId}'));
       assert.ok(rules.includes('allow list: if false;'));
       assert.ok(rules.includes('allow delete: if false;'));
-      assert.ok(rules.includes('data.explain <= 3'));
-      assert.ok(rules.includes('data.explain <= 20'));
+      assert.ok(rules.includes('dailyUsageTotal(data) <= 10'));
+      assert.ok(rules.includes('dailyUsageTotal(data) <= 25'));
+      assert.ok(!rules.includes('data.explain <= 3'));
+      assert.ok(!rules.includes('data.explain <= 20'));
       assert.ok(rules.includes('usageId == expectedDailyUsageId(request.auth.uid)'));
     },
   },
@@ -762,24 +785,10 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: 'Persistent daily quota limits (guest 3/2/1/1/2/3 vs Google 20/20/10/10/10/20), concurrency retries, UTC rollover, and fail-closed 503',
+    name: 'Unified daily quota limits (10/day guest, 25/day Google across all 6 modes), legacy doc preservation, concurrency retries, UTC rollover, and fail-closed 503',
     run: async () => {
-      assert.deepEqual(GUEST_DAILY_LIMITS, {
-        explain: 3,
-        solve: 2,
-        notes: 1,
-        quiz: 1,
-        practice: 2,
-        chat: 3,
-      });
-      assert.deepEqual(REGISTERED_DAILY_LIMITS, {
-        explain: 20,
-        solve: 20,
-        notes: 10,
-        quiz: 10,
-        practice: 10,
-        chat: 20,
-      });
+      assert.equal(GUEST_DAILY_TOTAL_LIMIT, 10);
+      assert.equal(REGISTERED_DAILY_TOTAL_LIMIT, 25);
 
       // Mock Firestore REST v1 backend using in-test document map + authorization assertion
       const docs = new Map<
@@ -868,36 +877,98 @@ const tests: TestCase[] = [
       let fakeNow = new Date('2026-11-28T23:55:00.000Z');
       const guestCtx = { uid: 'guest-1', isAnonymous: true, idToken: 'guest-jwt' };
 
-      // Guest Explain: 3 allowed, 4th blocked
-      for (let i = 0; i < 3; i += 1) {
-        const res = await consumeDailyFeatureQuota(guestCtx, 'explain', store, () => fakeNow);
-        assert.equal(res.allowed, true);
-        assert.equal(res.summary.remaining.explain, 2 - i);
-      }
-      const explain4 = await consumeDailyFeatureQuota(guestCtx, 'explain', store, () => fakeNow);
-      assert.equal(explain4.allowed, false);
-      assert.equal(explain4.summary.remaining.explain, 0);
+      // Preserve legacy per-mode document without resetting or deleting:
+      // Pre-existing 3 explain + 2 solve + 1 notes + 1 quiz + 1 practice = 8 total used -> 2 remaining for guest
+      const dateKeyDay1 = getUtcDateKey(fakeNow);
+      docs.set(`dailyUsage/guest-1_${dateKeyDay1}`, {
+        updateTime: 'legacy-ts-1',
+        fields: {
+          uid: { stringValue: 'guest-1' },
+          dateKey: { stringValue: dateKeyDay1 },
+          explain: { integerValue: '3' },
+          solve: { integerValue: '2' },
+          notes: { integerValue: '1' },
+          quiz: { integerValue: '1' },
+          practice: { integerValue: '1' },
+          chat: { integerValue: '0' },
+          createdAt: { timestampValue: '2026-11-28T10:00:00.000Z' },
+          updatedAt: { timestampValue: '2026-11-28T10:05:00.000Z' },
+        },
+      });
 
-      // Guest Notes: 1 allowed, 2nd blocked (with injected optimistic concurrency retry!)
+      const legacySummary = await getDailyQuotaSummary(guestCtx, store, () => fakeNow);
+      assert.equal(legacySummary.totalLimit, 10);
+      assert.equal(legacySummary.totalUsed, 8);
+      assert.equal(legacySummary.totalRemaining, 2);
+
+      // 9th turn succeeds in chat, 10th succeeds in notes (with optimistic concurrency conflict retry)
+      const turn9 = await consumeDailyFeatureQuota(guestCtx, 'chat', store, () => fakeNow);
+      assert.equal(turn9.allowed, true);
+      assert.equal(turn9.summary.totalUsed, 9);
+      assert.equal(turn9.summary.totalRemaining, 1);
+
       injectConflictOnce = true;
-      const notes1 = await consumeDailyFeatureQuota(guestCtx, 'notes', store, () => fakeNow);
-      assert.equal(notes1.allowed, true);
-      const notes2 = await consumeDailyFeatureQuota(guestCtx, 'notes', store, () => fakeNow);
-      assert.equal(notes2.allowed, false);
+      const turn10 = await consumeDailyFeatureQuota(guestCtx, 'notes', store, () => fakeNow);
+      assert.equal(turn10.allowed, true);
+      assert.equal(turn10.summary.totalUsed, 10);
+      assert.equal(turn10.summary.totalRemaining, 0);
 
-      // UTC midnight rollover resets guest limits to a fresh daily document
+      // Switching to any other mode at 10/10 does NOT grant extra allowance
+      for (const mode of ['explain', 'solve', 'notes', 'quiz', 'practice', 'chat'] as const) {
+        const blocked = await consumeDailyFeatureQuota(guestCtx, mode, store, () => fakeNow);
+        assert.equal(blocked.allowed, false, `Expected ${mode} to be blocked at 10/10`);
+        assert.equal(blocked.summary.totalRemaining, 0);
+      }
+
+      // UTC midnight rollover resets guest limits to 10 across all modes
       fakeNow = new Date('2026-11-29T00:01:00.000Z');
       assert.equal(getUtcDateKey(fakeNow), '2026_11_29');
       const rolledSummary = await getDailyQuotaSummary(guestCtx, store, () => fakeNow);
-      assert.equal(rolledSummary.remaining.explain, 3);
-      assert.equal(rolledSummary.remaining.notes, 1);
+      assert.equal(rolledSummary.totalLimit, 10);
+      assert.equal(rolledSummary.totalUsed, 0);
+      assert.equal(rolledSummary.totalRemaining, 10);
 
-      // Upgraded Google account keeps higher limits (e.g. 20/day solve)
-      const googleCtx = { uid: 'guest-1', isAnonymous: false, idToken: 'google-jwt' };
-      const googleSummary = await getDailyQuotaSummary(googleCtx, store, () => fakeNow);
-      assert.equal(googleSummary.tier, 'google');
-      assert.equal(googleSummary.imageSolvingAllowed, true);
-      assert.equal(googleSummary.limits.solve, 20);
+      // Concurrent consumption at Firestore level when 9/10 used: only 1 of 4 parallel calls succeeds
+      for (let i = 0; i < 9; i += 1) {
+        const res = await consumeDailyFeatureQuota(guestCtx, 'explain', store, () => fakeNow);
+        assert.equal(res.allowed, true);
+      }
+      const concurrentResults = await Promise.all([
+        consumeDailyFeatureQuota(guestCtx, 'solve', store, () => fakeNow),
+        consumeDailyFeatureQuota(guestCtx, 'quiz', store, () => fakeNow),
+        consumeDailyFeatureQuota(guestCtx, 'practice', store, () => fakeNow),
+        consumeDailyFeatureQuota(guestCtx, 'chat', store, () => fakeNow),
+      ]);
+      assert.equal(concurrentResults.filter((r) => r.allowed).length, 1);
+      assert.equal(concurrentResults.filter((r) => !r.allowed).length, 3);
+      const afterConcurrent = await getDailyQuotaSummary(guestCtx, store, () => fakeNow);
+      assert.equal(afterConcurrent.totalUsed, 10);
+
+      // Upgraded Google account (verified) gets 25/day total across all 6 modes
+      const googleCtx = { uid: 'google-user-1', isAnonymous: false, idToken: 'google-jwt' };
+      const googleInitial = await getDailyQuotaSummary(googleCtx, store, () => fakeNow);
+      assert.equal(googleInitial.tier, 'google');
+      assert.equal(googleInitial.imageSolvingAllowed, true);
+      assert.equal(googleInitial.totalLimit, 25);
+      assert.equal(googleInitial.totalRemaining, 25);
+
+      const modes = ['explain', 'solve', 'notes', 'quiz', 'practice', 'chat'] as const;
+      for (let i = 0; i < 25; i += 1) {
+        const res = await consumeDailyFeatureQuota(
+          googleCtx,
+          modes[i % modes.length],
+          store,
+          () => fakeNow
+        );
+        assert.equal(res.allowed, true);
+        assert.equal(res.summary.totalUsed, i + 1);
+        assert.equal(res.summary.totalRemaining, 25 - (i + 1));
+      }
+      for (const mode of modes) {
+        const googleBlocked = await consumeDailyFeatureQuota(googleCtx, mode, store, () => fakeNow);
+        assert.equal(googleBlocked.allowed, false, `Expected Google ${mode} to be blocked at 25/25`);
+        assert.equal(googleBlocked.summary.totalRemaining, 0);
+      }
 
       // Fail-closed behavior when Firestore REST fails (never falls back to in-memory)
       forceServerError = true;
@@ -905,6 +976,393 @@ const tests: TestCase[] = [
         () => consumeDailyFeatureQuota(guestCtx, 'explain', store, () => fakeNow),
         (err: unknown) => err instanceof QuotaServiceUnavailableError && err.statusCode === 503
       );
+      await assert.rejects(
+        () => reserveStudyQuotaSlot(guestCtx, 'explain', store, () => fakeNow, new StudyQuotaCoordinator()),
+        (err: unknown) => err instanceof QuotaServiceUnavailableError && err.statusCode === 503
+      );
+    },
+  },
+  {
+    name: 'Server enforces unified 10/25 daily limits across all 6 modes, prevents concurrent over-limit, and does not count failed or 422 requests',
+    run: async () => {
+      const storeMap = new Map<
+        string,
+        { counts: Record<'explain' | 'solve' | 'notes' | 'quiz' | 'practice' | 'chat', number>; updateTime: string; createdAtTimestamp: string }
+      >();
+      let seq = 0;
+      const inMemoryStore: DailyQuotaStore = {
+        async getUsage(uid, dateKey) {
+          const doc = storeMap.get(`${uid}_${dateKey}`);
+          return doc ? { ...doc, counts: { ...doc.counts } } : null;
+        },
+        async createUsage(uid, dateKey, counts) {
+          const key = `${uid}_${dateKey}`;
+          if (storeMap.has(key)) return 'conflict';
+          seq += 1;
+          storeMap.set(key, {
+            counts: { ...counts },
+            updateTime: `ts-${seq}`,
+            createdAtTimestamp: 'created-ts',
+          });
+          return 'ok';
+        },
+        async incrementUsage(uid, dateKey, existing, nextCounts) {
+          const key = `${uid}_${dateKey}`;
+          const cur = storeMap.get(key);
+          if (!cur || cur.updateTime !== existing.updateTime) return 'conflict';
+          seq += 1;
+          storeMap.set(key, {
+            counts: { ...nextCounts },
+            updateTime: `ts-${seq}`,
+            createdAtTimestamp: cur.createdAtTimestamp,
+          });
+          return 'ok';
+        },
+      };
+
+      let failNextAi = false;
+      let solveUnreadable = false;
+      let aiCallCount = 0;
+      const aiDelayMs = 25;
+
+      const waitAi = async () => {
+        aiCallCount += 1;
+        await new Promise((resolve) => setTimeout(resolve, aiDelayMs));
+        if (failNextAi) {
+          throw new Error('Upstream Gemini failure');
+        }
+      };
+
+      const app = await createApp({
+        isProd: true,
+        quotaStore: inMemoryStore,
+        quotaNow: () => new Date('2026-12-01T12:00:00.000Z'),
+        studySecurityMiddleware: createStudyApiSecurityMiddleware({
+          guestIpMaxRequests: 200,
+          guestUserMaxRequests: 200,
+          userMaxRequests: 200,
+          ipMaxRequests: 200,
+          verifyIdToken: async (token) => {
+            if (token === 'guest-token') {
+              return makeDecodedToken({
+                uid: 'guest-e2e',
+                email: undefined,
+                email_verified: false,
+                firebase: { identities: {}, sign_in_provider: 'anonymous' },
+              });
+            }
+            if (token === 'google-token') {
+              return makeDecodedToken({
+                uid: 'google-e2e',
+                email: 'student@example.com',
+                email_verified: true,
+              });
+            }
+            throw new Error('Invalid token');
+          },
+        }),
+        studyHandlers: {
+          generateExplanation: async (topic) => {
+            await waitAi();
+            return {
+              title: topic,
+              summary: 'Summary',
+              coreExplanation: 'Core',
+              realWorldExample: { title: 'Ex', scenario: 'Sc', connection: 'Cn' },
+              steps: [{ stepNumber: 1, heading: 'Step 1', detail: 'Detail' }],
+              keyTakeaways: ['Takeaway'],
+            };
+          },
+          solveQuestion: async () => {
+            await waitAi();
+            if (solveUnreadable) {
+              return {
+                isReadable: false,
+                errorReason: 'Image is too blurry.',
+                detectedQuestion: '',
+                subjectArea: 'Math',
+                methodSummary: '',
+                steps: [],
+                finalAnswer: '',
+                verificationTip: '',
+              };
+            }
+            return {
+              isReadable: true,
+              detectedQuestion: '2+2',
+              subjectArea: 'Math',
+              methodSummary: 'Addition',
+              steps: [{ stepNumber: 1, title: 'Add', work: '2+2=4', explanation: 'Sum' }],
+              finalAnswer: '4',
+              verificationTip: 'Checked',
+            };
+          },
+          generateSmartNotes: async (topic) => {
+            await waitAi();
+            return {
+              topicTitle: topic,
+              overview: 'Overview',
+              sections: [
+                {
+                  heading: 'Core',
+                  summary: 'Summary',
+                  bullets: ['Point 1'],
+                  example: 'Example',
+                },
+              ],
+              keyDefinitions: [{ term: 'Term', definition: 'Def' }],
+              quickReviewChecklist: ['Check'],
+            };
+          },
+          generateQuiz: async (topic) => {
+            await waitAi();
+            return {
+              topicTitle: topic,
+              questions: [
+                {
+                  id: 1,
+                  question: 'Q?',
+                  options: ['A', 'B', 'C', 'D'],
+                  correctIndex: 0,
+                  explanation: 'Exp',
+                },
+              ],
+            };
+          },
+          generateAdaptiveQuestion: async () => {
+            await waitAi();
+            return {
+              subjectTopic: 'Algebra',
+              availableConcepts: [{ name: 'Algebra', description: 'Basics' }],
+              question: {
+                id: 'q1',
+                conceptName: 'Algebra',
+                difficultyLevel: 1,
+                difficultyLabel: 'Foundational',
+                question: 'Solve x=1',
+                options: ['1', '2', '3', '4'],
+                correctIndex: 0,
+                hint: 'h',
+                explanation: '1',
+                whyThisQuestion: 'Starter',
+              },
+            };
+          },
+          generateChatReply: async () => {
+            await waitAi();
+            return 'Hello student!';
+          },
+        },
+      });
+
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      const postStudy = (token: string, route: string, body: unknown) =>
+        fetch(`${baseUrl}${route}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+
+      try {
+        // 1. Failed Gemini request does NOT consume quota
+        failNextAi = true;
+        const failedExplain = await postStudy('guest-token', '/api/study/explain', { topic: 'Gravity' });
+        assert.equal(failedExplain.status, 500);
+        failNextAi = false;
+
+        // 2. Unreadable Solve (422) does NOT consume quota
+        solveUnreadable = true;
+        const unreadableSolve = await postStudy('guest-token', '/api/study/solve', { topic: 'Blurry' });
+        assert.equal(unreadableSolve.status, 422);
+        solveUnreadable = false;
+
+        // 3. Invalid 400 / Forbidden guest image 403 do NOT consume quota
+        const invalidNotes = await postStudy('guest-token', '/api/study/notes', { topic: '' });
+        assert.equal(invalidNotes.status, 400);
+        const guestImageSolve = await postStudy('guest-token', '/api/study/solve', {
+          topic: 'Solve',
+          image: { mimeType: 'image/png', data: VALID_1X1_PNG_BASE64 },
+        });
+        assert.equal(guestImageSolve.status, 403);
+
+        // Verify Guest usage is still 0/10
+        const qRes0 = await fetch(`${baseUrl}/api/study/quota`, {
+          headers: { Authorization: 'Bearer guest-token' },
+        });
+        assert.equal(qRes0.status, 200);
+        const q0 = (await qRes0.json()) as { totalUsed: number; totalRemaining: number; totalLimit: number };
+        assert.equal(q0.totalLimit, 10);
+        assert.equal(q0.totalUsed, 0);
+        assert.equal(q0.totalRemaining, 10);
+
+        // 4. Consume 9 guest turns across all 6 modes
+        const allSixRequests: Array<[string, unknown]> = [
+          ['/api/study/explain', { topic: 'Mitosis' }],
+          ['/api/study/solve', { topic: '2x = 6' }],
+          ['/api/study/notes', { topic: 'Thermodynamics' }],
+          ['/api/study/quiz', { topic: 'Periodic Table' }],
+          ['/api/study/adaptive-next', { topic: 'Calculus', targetDifficulty: 2 }],
+          ['/api/study/chat', { messages: [{ role: 'user', text: 'Hi' }] }],
+          ['/api/study/explain', { topic: 'Osmosis' }],
+          ['/api/study/notes', { topic: 'Photosynthesis' }],
+          ['/api/study/quiz', { topic: 'Kinematics' }],
+        ];
+        for (let i = 0; i < allSixRequests.length; i += 1) {
+          const [route, payload] = allSixRequests[i];
+          const res = await postStudy('guest-token', route, payload);
+          assert.equal(res.status, 200, `Guest turn ${i + 1} (${route}) should succeed`);
+          const data = (await res.json()) as { quota: { totalUsed: number; totalRemaining: number } };
+          assert.equal(data.quota.totalUsed, i + 1);
+          assert.equal(data.quota.totalRemaining, 10 - (i + 1));
+        }
+
+        // 5. Concurrent boundary test at 9/10 used: fire 3 simultaneous requests across different modes
+        const aiCountBeforeRace = aiCallCount;
+        const [race1, race2, race3] = await Promise.all([
+          postStudy('guest-token', '/api/study/chat', { messages: [{ role: 'user', text: 'Race 1' }] }),
+          postStudy('guest-token', '/api/study/solve', { topic: 'Race 2' }),
+          postStudy('guest-token', '/api/study/adaptive-next', { topic: 'Race 3', targetDifficulty: 1 }),
+        ]);
+        const raceStatuses = [race1.status, race2.status, race3.status].sort();
+        assert.deepEqual(raceStatuses, [200, 429, 429]);
+        // Critical: in-flight reservation prevented excess Gemini calls past the 10th slot!
+        assert.equal(aiCallCount - aiCountBeforeRace, 1);
+
+        // 6. Switching modes after 10/10 remains blocked with 429
+        const afterLimit = await postStudy('guest-token', '/api/study/explain', { topic: 'Blocked' });
+        assert.equal(afterLimit.status, 429);
+
+        // 7. Google user gets 25 turns total across modes, 26th blocked, failed AI doesn't count
+        for (let i = 0; i < 24; i += 1) {
+          const [route, payload] = allSixRequests[i % 6];
+          const res = await postStudy('google-token', route, payload);
+          assert.equal(res.status, 200);
+        }
+        // Fail #25 once -> should still leave 1 slot remaining
+        failNextAi = true;
+        const failedGoogle = await postStudy('google-token', '/api/study/explain', { topic: 'Fail 25' });
+        assert.equal(failedGoogle.status, 500);
+        failNextAi = false;
+
+        // Now real #25 succeeds, #26 fails with 429
+        const pass25 = await postStudy('google-token', '/api/study/chat', {
+          messages: [{ role: 'user', text: 'Turn 25' }],
+        });
+        assert.equal(pass25.status, 200);
+        const pass25Json = (await pass25.json()) as { quota: { totalUsed: number; totalRemaining: number; totalLimit: number } };
+        assert.equal(pass25Json.quota.totalLimit, 25);
+        assert.equal(pass25Json.quota.totalUsed, 25);
+        assert.equal(pass25Json.quota.totalRemaining, 0);
+
+        const blocked26 = await postStudy('google-token', '/api/study/notes', { topic: 'Turn 26' });
+        assert.equal(blocked26.status, 429);
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        );
+      }
+    },
+  },
+  {
+    name: 'Quota UI components render unified daily totals (10 guest, 25 Google) without per-mode limits',
+    run: () => {
+      const guestQuota = buildQuotaSummary(
+        'guest',
+        '2026_12_01',
+        { explain: 2, solve: 1, notes: 1, quiz: 0, practice: 1, chat: 0 },
+        new Date('2026-12-01T12:00:00.000Z')
+      );
+      const googleQuota = buildQuotaSummary(
+        'google',
+        '2026_12_01',
+        { explain: 4, solve: 2, notes: 1, quiz: 2, practice: 1, chat: 0 },
+        new Date('2026-12-01T12:00:00.000Z')
+      );
+
+      const guestComposerHtml = renderToStaticMarkup(
+        React.createElement(BottomComposer, {
+          inputText: '',
+          onInputTextChange: () => {},
+          onAttachedImageChange: () => {},
+          modeOverride: 'auto',
+          onModeOverrideChange: () => {},
+          learningMode: 'new',
+          isBusy: false,
+          canUploadImage: false,
+          quotaSummary: guestQuota,
+          hasConversationHistory: false,
+          languageInfo: SUPPORTED_LANGUAGES[0],
+          onSend: () => {},
+        })
+      );
+      assert.ok(guestComposerHtml.includes('5/10'));
+      assert.ok(!guestComposerHtml.includes('Explain 0/3'));
+
+      const googleComposerHtml = renderToStaticMarkup(
+        React.createElement(BottomComposer, {
+          inputText: '',
+          onInputTextChange: () => {},
+          onAttachedImageChange: () => {},
+          modeOverride: 'auto',
+          onModeOverrideChange: () => {},
+          learningMode: 'new',
+          isBusy: false,
+          canUploadImage: true,
+          quotaSummary: googleQuota,
+          hasConversationHistory: false,
+          languageInfo: SUPPORTED_LANGUAGES[0],
+          onSend: () => {},
+        })
+      );
+      assert.ok(googleComposerHtml.includes('15/25'));
+
+      const guestSidebarHtml = renderToStaticMarkup(
+        React.createElement(ChatSidebar, {
+          isSignedIn: false,
+          user: null,
+          chats: [],
+          activeChatId: null,
+          chatsLoading: false,
+          inPracticeView: false,
+          quotaSummary: guestQuota,
+          onNewChat: () => {},
+          onSelectChat: () => {},
+          onRenameChat: async () => {},
+          onDeleteChat: async () => {},
+          onOpenAuth: () => {},
+          onOpenPractice: () => {},
+          onOpenSettings: () => {},
+          onSignOut: () => {},
+        })
+      );
+      assert.ok(guestSidebarHtml.includes('Daily Questions Left'));
+      assert.ok(guestSidebarHtml.includes('5/10'));
+      assert.ok(!guestSidebarHtml.includes('1/2'));
+
+      const googleSettingsHtml = renderToStaticMarkup(
+        React.createElement(SettingsModal, {
+          isOpen: true,
+          language: 'auto',
+          learningMode: 'new',
+          user: null,
+          isGoogleUser: false,
+          quotaSummary: googleQuota,
+          onLanguageChange: () => {},
+          onLearningModeChange: () => {},
+          onOpenAuth: () => {},
+          onSignOut: () => {},
+          onClose: () => {},
+        })
+      );
+      assert.ok(googleSettingsHtml.includes('15/25'));
+      assert.ok(googleSettingsHtml.includes('10 used today'));
     },
   },
   {
@@ -923,6 +1381,509 @@ const tests: TestCase[] = [
       assert.ok(serverSrc.includes("reserveStudyQuotaOrRespond(req, res, 'quiz')"));
       assert.ok(serverSrc.includes("reserveStudyQuotaOrRespond(req, res, 'practice')"));
       assert.ok(serverSrc.includes("reserveStudyQuotaOrRespond(req, res, 'chat')"));
+    },
+  },
+  {
+    name: 'Server /api/* fallback returns JSON 404 instead of SPA HTML while normal frontend routes still serve SPA',
+    run: async () => {
+      const tempDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studymate-spa-test-'));
+      fs.writeFileSync(
+        path.join(tempDistDir, 'index.html'),
+        '<!doctype html><html><body><div id="root">StudyMate SPA</div></body></html>',
+        'utf8'
+      );
+
+      const app = await createApp({
+        isProd: true,
+        distDir: tempDistDir,
+        studySecurityMiddleware: createStudyApiSecurityMiddleware({
+          verifyIdToken: async (token) => {
+            if (token === 'valid-token') {
+              return makeDecodedToken({ uid: 'u-verified', email_verified: true });
+            }
+            throw new Error('Invalid token');
+          },
+        }),
+      });
+
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      try {
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
+        assert.ok((healthRes.headers.get('content-type') || '').includes('application/json'));
+        assert.deepEqual(await healthRes.json(), { ok: true });
+
+        // Unmatched API GET & POST must return JSON 404, never SPA index.html
+        for (const method of ['GET', 'POST'] as const) {
+          const unknownApiRes = await fetch(`${baseUrl}/api/does-not-exist`, { method });
+          assert.equal(unknownApiRes.status, 404);
+          assert.ok(
+            (unknownApiRes.headers.get('content-type') || '').includes('application/json'),
+            `Expected JSON content-type for ${method} /api/does-not-exist`
+          );
+          const body = (await unknownApiRes.json()) as { error?: string };
+          assert.equal(body.error, 'API endpoint not found.');
+        }
+
+        // Unauthenticated GET /api/study/explain must still be rejected by auth middleware with 401 JSON
+        const unauthGetStudy = await fetch(`${baseUrl}/api/study/explain`);
+        assert.equal(unauthGetStudy.status, 401);
+        assert.ok((unauthGetStudy.headers.get('content-type') || '').includes('application/json'));
+
+        // Authenticated wrong-method GET /api/study/explain must return JSON 404, never SPA HTML
+        const authWrongMethod = await fetch(`${baseUrl}/api/study/explain`, {
+          headers: { Authorization: 'Bearer valid-token' },
+        });
+        assert.equal(authWrongMethod.status, 404);
+        assert.ok((authWrongMethod.headers.get('content-type') || '').includes('application/json'));
+        assert.deepEqual(await authWrongMethod.json(), { error: 'API endpoint not found.' });
+
+        // Normal frontend routes must still serve SPA index.html
+        for (const route of ['/', '/study/session-123']) {
+          const spaRes = await fetch(`${baseUrl}${route}`);
+          assert.equal(spaRes.status, 200);
+          assert.ok((spaRes.headers.get('content-type') || '').includes('text/html'));
+          const html = await spaRes.text();
+          assert.ok(html.includes('StudyMate SPA'));
+        }
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        );
+        fs.rmSync(tempDistDir, { recursive: true, force: true });
+      }
+    },
+  },
+  {
+    name: 'Proxy-safe error guards enforce opt-in header, NGINX_PORT+APPLET_ID env vars, loopback socket, and valid localhost Host',
+    run: async () => {
+      const previewEnv = { NGINX_PORT: '8080', APPLET_ID: 'applet-123' } as NodeJS.ProcessEnv;
+
+      assert.equal(hasPreviewProxyEnv(previewEnv), true);
+      assert.equal(hasPreviewProxyEnv({ NGINX_PORT: '8080' }), false);
+      assert.equal(hasPreviewProxyEnv({ APPLET_ID: 'applet-123' }), false);
+      assert.equal(hasPreviewProxyEnv({ NGINX_PORT: '  ', APPLET_ID: 'applet-123' }), false);
+      assert.equal(hasPreviewProxyEnv({ NGINX_PORT: '8080', APPLET_ID: '' }), false);
+
+      assert.equal(isLoopbackSocketAddress('127.0.0.1'), true);
+      assert.equal(isLoopbackSocketAddress('::1'), true);
+      assert.equal(isLoopbackSocketAddress('::ffff:127.0.0.1'), true);
+      assert.equal(isLoopbackSocketAddress('203.0.113.10'), false);
+      assert.equal(isLoopbackSocketAddress('10.0.0.5'), false);
+      assert.equal(isLoopbackSocketAddress(undefined), false);
+
+      assert.equal(isLocalhostHostHeader('localhost'), true);
+      assert.equal(isLocalhostHostHeader('localhost:3000'), true);
+      assert.equal(isLocalhostHostHeader('LOCALHOST:65535'), true);
+      assert.equal(isLocalhostHostHeader('127.0.0.1:3000'), false);
+      assert.equal(isLocalhostHostHeader('example.com'), false);
+      assert.equal(isLocalhostHostHeader('localhost.evil.com'), false);
+      assert.equal(isLocalhostHostHeader('sub.localhost:3000'), false);
+      assert.equal(isLocalhostHostHeader('localhost:0'), false);
+      assert.equal(isLocalhostHostHeader('localhost:0300'), false);
+      assert.equal(isLocalhostHostHeader('localhost:65536'), false);
+      assert.equal(isLocalhostHostHeader('localhost:abc'), false);
+      assert.equal(isLocalhostHostHeader('localhost:'), false);
+
+      const makeMockReq = (overrides: {
+        header?: string;
+        remoteAddress?: string;
+        host?: string | string[];
+        forwardedFor?: string;
+      }): Request => {
+        const headers: Record<string, string | string[]> = {
+          ...(overrides.header !== undefined
+            ? { [STUDY_PROXY_SAFE_REQUEST_HEADER.toLowerCase()]: overrides.header }
+            : {}),
+          ...(overrides.host !== undefined ? { host: overrides.host } : {}),
+          ...(overrides.forwardedFor !== undefined
+            ? { 'x-forwarded-for': overrides.forwardedFor }
+            : {}),
+        };
+        return {
+          headers,
+          socket: { remoteAddress: overrides.remoteAddress },
+          get(name: string) {
+            const val = headers[name.toLowerCase()];
+            return Array.isArray(val) ? val.join(', ') : val;
+          },
+        } as unknown as Request;
+      };
+
+      // All 4 conditions present across all loopback forms -> enabled
+      for (const remoteAddress of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+        assert.equal(
+          shouldEnableStudyProxySafeErrors(
+            makeMockReq({ header: '1', remoteAddress, host: 'localhost:3000' }),
+            previewEnv
+          ),
+          true
+        );
+      }
+
+      // Non-loopback socket stays disabled even if X-Forwarded-For is spoofed to 127.0.0.1
+      assert.equal(
+        shouldEnableStudyProxySafeErrors(
+          makeMockReq({
+            header: '1',
+            remoteAddress: '203.0.113.10',
+            host: 'localhost:3000',
+            forwardedFor: '127.0.0.1',
+          }),
+          previewEnv
+        ),
+        false
+      );
+
+      // Missing/invalid opt-in header, missing env vars, or invalid Host -> disabled
+      assert.equal(
+        shouldEnableStudyProxySafeErrors(
+          makeMockReq({ remoteAddress: '127.0.0.1', host: 'localhost:3000' }),
+          previewEnv
+        ),
+        false
+      );
+      assert.equal(
+        shouldEnableStudyProxySafeErrors(
+          makeMockReq({ header: '0', remoteAddress: '127.0.0.1', host: 'localhost:3000' }),
+          previewEnv
+        ),
+        false
+      );
+      assert.equal(
+        shouldEnableStudyProxySafeErrors(
+          makeMockReq({ header: '1', remoteAddress: '127.0.0.1', host: 'localhost:3000' }),
+          {}
+        ),
+        false
+      );
+      assert.equal(
+        shouldEnableStudyProxySafeErrors(
+          makeMockReq({ header: '1', remoteAddress: '127.0.0.1', host: '127.0.0.1:3000' }),
+          previewEnv
+        ),
+        false
+      );
+
+      // Real Express HTTP server verifying 502/503/504 conversion vs 401/403/429/200 & plain-text pass-through
+      const middlewareApp = express();
+      middlewareApp.use(
+        '/api/study',
+        createStudyProxySafeErrorsMiddleware({ env: previewEnv })
+      );
+      middlewareApp.get('/api/study/status/:code', (req: Request, res: Response) => {
+        const code = Number(req.params.code);
+        if (req.query.plain === '1') {
+          res.status(code).type('text/plain').send('plain error');
+          return;
+        }
+        // Attempted client/handler upstreamStatus value must always be overwritten by server statusCode
+        res.status(code).json({
+          error: `Error ${code}`,
+          upstreamStatus: 200,
+        });
+      });
+
+      const server = http.createServer(middlewareApp);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address() as AddressInfo;
+
+      const sendRawHttp = (
+        urlPath: string,
+        headers: Record<string, string>
+      ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port: address.port,
+              path: urlPath,
+              method: 'GET',
+              headers,
+            },
+            (res) => {
+              let body = '';
+              res.setEncoding('utf8');
+              res.on('data', (chunk) => {
+                body += chunk;
+              });
+              res.on('end', () => {
+                resolve({ status: res.statusCode ?? 0, headers: res.headers, body });
+              });
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+
+      try {
+        // 1. With all preview conditions met, 502/503/504 JSON maps to 500 + marker + server-derived upstreamStatus
+        for (const upstream of [502, 503, 504]) {
+          const res = await sendRawHttp(`/api/study/status/${upstream}`, {
+            Host: 'localhost:3000',
+            [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+          });
+          assert.equal(res.status, 500);
+          assert.equal(res.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], '1');
+          const parsed = JSON.parse(res.body) as { error: string; upstreamStatus: number };
+          assert.equal(parsed.error, `Error ${upstream}`);
+          assert.equal(parsed.upstreamStatus, upstream);
+        }
+
+        // 2. Host: localhost without explicit port is also valid
+        const resNoPort = await sendRawHttp('/api/study/status/503', {
+          Host: 'localhost',
+          [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+        });
+        assert.equal(resNoPort.status, 500);
+        assert.equal(resNoPort.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], '1');
+
+        // 3. 401, 403, 429, 400, 200 remain completely unchanged
+        for (const untouched of [200, 400, 401, 403, 429]) {
+          const res = await sendRawHttp(`/api/study/status/${untouched}`, {
+            Host: 'localhost:3000',
+            [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+          });
+          assert.equal(res.status, untouched);
+          assert.equal(res.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], undefined);
+        }
+
+        // 4. Plain-text 503 is NOT JSON and remains native 503
+        const plainRes = await sendRawHttp('/api/study/status/503?plain=1', {
+          Host: 'localhost:3000',
+          [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+        });
+        assert.equal(plainRes.status, 503);
+        assert.equal(plainRes.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], undefined);
+
+        const badHeaderCases: Array<Record<string, string>> = [
+          { Host: 'localhost:3000' },
+          { Host: `127.0.0.1:${address.port}`, [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1' },
+          { Host: 'localhost:99999', [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1' },
+          { Host: 'evil.example', [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1' },
+        ];
+        for (const badHeaders of badHeaderCases) {
+          const directRes = await sendRawHttp('/api/study/status/503', badHeaders);
+          assert.equal(directRes.status, 503);
+          assert.equal(
+            directRes.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()],
+            undefined
+          );
+        }
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        );
+      }
+    },
+  },
+  {
+    name: 'createApp preserves native 503 for production/direct callers and uses proxy-safe transport only when preview guards match, without altering 401/403/429',
+    run: async () => {
+      const storeMap = new Map<
+        string,
+        { counts: Record<'explain' | 'solve' | 'notes' | 'quiz' | 'practice' | 'chat', number>; updateTime: string; createdAtTimestamp: string }
+      >();
+      const memQuotaStore: DailyQuotaStore = {
+        async getUsage() {
+          return null;
+        },
+        async createUsage(uid, dateKey, counts) {
+          storeMap.set(`${uid}_${dateKey}`, {
+            counts: { ...counts },
+            updateTime: 'ts-1',
+            createdAtTimestamp: 'ts-0',
+          });
+          return 'ok';
+        },
+        async incrementUsage() {
+          return 'ok';
+        },
+      };
+
+      const makeTestApp = (isProd: boolean, envForProxy: NodeJS.ProcessEnv) =>
+        createApp({
+          isProd,
+          quotaStore: memQuotaStore,
+          quotaNow: () => new Date('2026-12-03T10:00:00.000Z'),
+          studyProxySafeErrorsMiddleware: createStudyProxySafeErrorsMiddleware({
+            env: envForProxy,
+          }),
+          studySecurityMiddleware: createStudyApiSecurityMiddleware({
+            ipMaxRequests: 200,
+            guestIpMaxRequests: 200,
+            guestUserMaxRequests: 200,
+            userMaxRequests: 200,
+            verifyIdToken: async (token) => {
+              if (token === 'guest-token') {
+                return makeDecodedToken({
+                  uid: 'guest-proxy-test',
+                  email: undefined,
+                  email_verified: false,
+                  firebase: { identities: {}, sign_in_provider: 'anonymous' },
+                });
+              }
+              if (token === 'unverified-token') {
+                return makeDecodedToken({
+                  uid: 'unverified-proxy-test',
+                  email_verified: false,
+                });
+              }
+              throw new Error('Invalid token');
+            },
+          }),
+          studyHandlers: {
+            generateExplanation: async () => {
+              throw new Error('503 UNAVAILABLE: Service temporarily busy.');
+            },
+          },
+        });
+
+      const sendPost = (
+        port: number,
+        route: string,
+        headers: Record<string, string>,
+        body: unknown
+      ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+        new Promise((resolve, reject) => {
+          const payload = JSON.stringify(body);
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: route,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': String(Buffer.byteLength(payload)),
+                ...headers,
+              },
+            },
+            (res) => {
+              let data = '';
+              res.setEncoding('utf8');
+              res.on('data', (chunk) => {
+                data += chunk;
+              });
+              res.on('end', () => {
+                resolve({ status: res.statusCode ?? 0, headers: res.headers, body: data });
+              });
+            }
+          );
+          req.on('error', reject);
+          req.write(payload);
+          req.end();
+        });
+
+      // Case A: Production app (no NGINX_PORT / APPLET_ID) -> native 503 even if client spoofs proxy header & localhost Host
+      const prodApp = await makeTestApp(true, {});
+      const prodServer = http.createServer(prodApp);
+      await new Promise<void>((resolve) => prodServer.listen(0, '127.0.0.1', resolve));
+      const prodPort = (prodServer.address() as AddressInfo).port;
+      try {
+        const prodRes = await sendPost(
+          prodPort,
+          '/api/study/explain',
+          {
+            Host: 'localhost:3000',
+            Authorization: 'Bearer guest-token',
+            [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+          },
+          { topic: 'Gravity' }
+        );
+        assert.equal(prodRes.status, 503);
+        assert.equal(prodRes.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], undefined);
+        const parsedProd = JSON.parse(prodRes.body) as { error: string; upstreamStatus?: number };
+        assert.equal(
+          parsedProd.error,
+          'The AI service is temporarily busy. Please try again in a few seconds.'
+        );
+        assert.equal(parsedProd.upstreamStatus, undefined);
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          prodServer.close((err) => (err ? reject(err) : resolve()))
+        );
+      }
+
+      // Case B: AI Studio preview env -> proxy-safe 500 + upstreamStatus 503 only for verified preview requests,
+      // while direct callers still get 503 and 401/403 stay native
+      const previewApp = await makeTestApp(true, {
+        NGINX_PORT: '8080',
+        APPLET_ID: 'b2d481eb-223e-4ad5-8033-c3fb43a7e1a7',
+      });
+      const previewServer = http.createServer(previewApp);
+      await new Promise<void>((resolve) => previewServer.listen(0, '127.0.0.1', resolve));
+      const previewPort = (previewServer.address() as AddressInfo).port;
+      try {
+        const preview503 = await sendPost(
+          previewPort,
+          '/api/study/explain',
+          {
+            Host: 'localhost:3000',
+            Authorization: 'Bearer guest-token',
+            [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+          },
+          { topic: 'Gravity' }
+        );
+        assert.equal(preview503.status, 500);
+        assert.equal(preview503.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], '1');
+        const parsedPreview = JSON.parse(preview503.body) as {
+          error: string;
+          upstreamStatus: number;
+        };
+        assert.equal(
+          parsedPreview.error,
+          'The AI service is temporarily busy. Please try again in a few seconds.'
+        );
+        assert.equal(parsedPreview.upstreamStatus, 503);
+
+        // Direct caller without opt-in header still gets native 503
+        const direct503 = await sendPost(
+          previewPort,
+          '/api/study/explain',
+          {
+            Host: `127.0.0.1:${previewPort}`,
+            Authorization: 'Bearer guest-token',
+          },
+          { topic: 'Gravity' }
+        );
+        assert.equal(direct503.status, 503);
+        assert.equal(direct503.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], undefined);
+
+        // 401 and 403 remain native even with preview opt-in header
+        const unauthRes = await sendPost(
+          previewPort,
+          '/api/study/explain',
+          {
+            Host: 'localhost:3000',
+            [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+          },
+          { topic: 'Gravity' }
+        );
+        assert.equal(unauthRes.status, 401);
+        assert.equal(unauthRes.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], undefined);
+
+        const forbiddenRes = await sendPost(
+          previewPort,
+          '/api/study/explain',
+          {
+            Host: 'localhost:3000',
+            Authorization: 'Bearer unverified-token',
+            [STUDY_PROXY_SAFE_REQUEST_HEADER]: '1',
+          },
+          { topic: 'Gravity' }
+        );
+        assert.equal(forbiddenRes.status, 403);
+        assert.equal(forbiddenRes.headers[STUDY_PROXY_SAFE_RESPONSE_HEADER.toLowerCase()], undefined);
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          previewServer.close((err) => (err ? reject(err) : resolve()))
+        );
+      }
     },
   },
 ];

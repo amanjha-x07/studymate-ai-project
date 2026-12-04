@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -96,6 +96,14 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyChatId, setBusyChatId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingChatId(null);
+    setDraftTitle('');
+    setConfirmDeleteId(null);
+    setBusyChatId(null);
+    setActionError(null);
+  }, [user?.uid, isSignedIn]);
 
   const groupedChats = useMemo(() => groupChatsByDate(chats), [chats]);
 
@@ -366,43 +374,16 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               </p>
             </div>
             {quotaSummary && quotaSummary.tier === 'guest' && (
-              <div className="grid grid-cols-2 gap-1.5 border-t border-slate-100 pt-2.5 text-[11px]">
-                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
-                  <span>Explain</span>
-                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                    {quotaSummary.remaining.explain}/{quotaSummary.limits.explain}
+              <div className="space-y-1.5 border-t border-slate-100 pt-2.5 text-xs">
+                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2.5 py-2">
+                  <span className="font-medium text-slate-600">Daily Questions Left</span>
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                    {quotaSummary.totalRemaining}/{quotaSummary.totalLimit}
                   </span>
                 </div>
-                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
-                  <span>Solve</span>
-                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                    {quotaSummary.remaining.solve}/{quotaSummary.limits.solve}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
-                  <span>Notes</span>
-                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                    {quotaSummary.remaining.notes}/{quotaSummary.limits.notes}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
-                  <span>Quiz</span>
-                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                    {quotaSummary.remaining.quiz}/{quotaSummary.limits.quiz}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
-                  <span>Practice</span>
-                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                    {quotaSummary.remaining.practice}/{quotaSummary.limits.practice}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between rounded-lg bg-slate-50 px-2 py-1 text-slate-600">
-                  <span>Chat</span>
-                  <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                    {quotaSummary.remaining.chat}/{quotaSummary.limits.chat}
-                  </span>
-                </div>
+                <p className="text-[11px] text-slate-400">
+                  Shared across Explain, Solve, Smart Notes, Quiz, Adaptive Practice &amp; Chat.
+                </p>
               </div>
             )}
             <button

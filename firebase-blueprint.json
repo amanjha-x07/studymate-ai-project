@@ -280,7 +280,7 @@
     },
     "DailyUsageRecord": {
       "title": "DailyUsageRecord",
-      "description": "Server-enforced daily per-UID AI feature usage counters keyed by uid and UTC date.",
+      "description": "Server-enforced daily per-UID AI study usage counters keyed by uid and UTC date, sharing a unified daily total (10 guest, 25 verified Google) across all six study modes.",
       "type": "object",
       "properties": {
         "uid": {
@@ -298,27 +298,27 @@
         },
         "explain": {
           "type": "integer",
-          "description": "Daily Explain requests consumed (0..3 guest, 0..20 Google)."
+          "description": "Daily Explain requests consumed toward the shared total limit (sum across all 6 modes <= 10 guest, <= 25 Google)."
         },
         "solve": {
           "type": "integer",
-          "description": "Daily Solve requests consumed (0..2 guest, 0..20 Google)."
+          "description": "Daily Solve requests consumed toward the shared total limit (sum across all 6 modes <= 10 guest, <= 25 Google)."
         },
         "notes": {
           "type": "integer",
-          "description": "Daily Smart Notes requests consumed (0..1 guest, 0..10 Google)."
+          "description": "Daily Smart Notes requests consumed toward the shared total limit (sum across all 6 modes <= 10 guest, <= 25 Google)."
         },
         "quiz": {
           "type": "integer",
-          "description": "Daily Quiz requests consumed (0..1 guest, 0..10 Google)."
+          "description": "Daily Quiz requests consumed toward the shared total limit (sum across all 6 modes <= 10 guest, <= 25 Google)."
         },
         "practice": {
           "type": "integer",
-          "description": "Daily Adaptive Practice requests consumed (0..2 guest, 0..10 Google)."
+          "description": "Daily Adaptive Practice requests consumed toward the shared total limit (sum across all 6 modes <= 10 guest, <= 25 Google)."
         },
         "chat": {
           "type": "integer",
-          "description": "Daily Chat requests consumed (0..3 guest, 0..20 Google)."
+          "description": "Daily Chat requests consumed toward the shared total limit (sum across all 6 modes <= 10 guest, <= 25 Google)."
         },
         "createdAt": {
           "type": "string",
@@ -374,7 +374,7 @@
       "schema": {
         "$ref": "#/entities/DailyUsageRecord"
       },
-      "description": "Daily per-UID AI feature usage counters enforced monotonically in Firestore."
+      "description": "Unified daily per-UID AI study usage counters (10/day guest, 25/day verified Google across all 6 modes) enforced monotonically in Firestore."
     }
   }
 }

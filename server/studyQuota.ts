@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { StudyFeature } from '../src/types/study.ts';
+import type {
+  DailyQuotaSummary,
+  FeatureUsageCounts,
+  QuotaTier,
+  StudyFeature,
+} from '../src/types/study.ts';
+
+export type { DailyQuotaSummary, FeatureUsageCounts, QuotaTier, StudyFeature };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-export type QuotaTier = 'guest' | 'google';
 
 export const STUDY_FEATURES: readonly StudyFeature[] = [
   'explain',
@@ -26,35 +31,8 @@ export const FEATURE_DISPLAY_LABELS: Record<StudyFeature, string> = {
   chat: 'Chat',
 };
 
-export const GUEST_DAILY_LIMITS: Record<StudyFeature, number> = {
-  explain: 3,
-  solve: 2,
-  notes: 1,
-  quiz: 1,
-  practice: 2,
-  chat: 3,
-};
-
-export const REGISTERED_DAILY_LIMITS: Record<StudyFeature, number> = {
-  explain: 20,
-  solve: 20,
-  notes: 10,
-  quiz: 10,
-  practice: 10,
-  chat: 20,
-};
-
-export type FeatureUsageCounts = Record<StudyFeature, number>;
-
-export interface DailyQuotaSummary {
-  tier: QuotaTier;
-  dateKey: string;
-  resetAtUtc: string;
-  imageSolvingAllowed: boolean;
-  limits: FeatureUsageCounts;
-  used: FeatureUsageCounts;
-  remaining: FeatureUsageCounts;
-}
+export const GUEST_DAILY_TOTAL_LIMIT = 10;
+export const REGISTERED_DAILY_TOTAL_LIMIT = 25;
 
 export interface StoredUsageDoc {
   counts: FeatureUsageCounts;
@@ -133,8 +111,20 @@ export function getNextUtcMidnightIso(now: Date = new Date()): string {
   ).toISOString();
 }
 
+export function getDailyTotalLimitForTier(tier: QuotaTier): number {
+  return tier === 'guest' ? GUEST_DAILY_TOTAL_LIMIT : REGISTERED_DAILY_TOTAL_LIMIT;
+}
+
 export function getDailyLimitsForTier(tier: QuotaTier): FeatureUsageCounts {
-  return tier === 'guest' ? { ...GUEST_DAILY_LIMITS } : { ...REGISTERED_DAILY_LIMITS };
+  const totalLimit = getDailyTotalLimitForTier(tier);
+  return {
+    explain: totalLimit,
+    solve: totalLimit,
+    notes: totalLimit,
+    quiz: totalLimit,
+    practice: totalLimit,
+    chat: totalLimit,
+  };
 }
 
 export function zeroUsageCounts(): FeatureUsageCounts {
@@ -148,22 +138,36 @@ export function zeroUsageCounts(): FeatureUsageCounts {
   };
 }
 
+export function sumUsageCounts(counts: FeatureUsageCounts): number {
+  let total = 0;
+  for (const feature of STUDY_FEATURES) {
+    total += counts[feature] ?? 0;
+  }
+  return total;
+}
+
 export function buildQuotaSummary(
   tier: QuotaTier,
   dateKey: string,
   used: FeatureUsageCounts,
   now: Date = new Date()
 ): DailyQuotaSummary {
+  const totalLimit = getDailyTotalLimitForTier(tier);
+  const totalUsed = sumUsageCounts(used);
+  const totalRemaining = Math.max(0, totalLimit - totalUsed);
   const limits = getDailyLimitsForTier(tier);
   const remaining = zeroUsageCounts();
   for (const feature of STUDY_FEATURES) {
-    remaining[feature] = Math.max(0, limits[feature] - used[feature]);
+    remaining[feature] = totalRemaining;
   }
   return {
     tier,
     dateKey,
     resetAtUtc: getNextUtcMidnightIso(now),
     imageSolvingAllowed: tier === 'google',
+    totalLimit,
+    totalUsed,
+    totalRemaining,
     limits,
     used: { ...used },
     remaining,
@@ -386,7 +390,7 @@ export interface QuotaAuthContext {
 
 let defaultQuotaStore: DailyQuotaStore | null = null;
 
-function getDefaultQuotaStore(): DailyQuotaStore {
+export function getDefaultQuotaStore(): DailyQuotaStore {
   if (!defaultQuotaStore) {
     defaultQuotaStore = new FirestoreRestQuotaStore();
   }
@@ -395,14 +399,13 @@ function getDefaultQuotaStore(): DailyQuotaStore {
 
 export function formatQuotaExceededMessage(
   tier: QuotaTier,
-  feature: StudyFeature,
-  limit: number
+  _feature?: StudyFeature,
+  limit: number = getDailyTotalLimitForTier(tier)
 ): string {
-  const label = FEATURE_DISPLAY_LABELS[feature];
   if (tier === 'guest') {
-    return `You have used all ${limit} free Guest ${label} ${limit === 1 ? 'request' : 'requests'} for today. Sign in with Google for higher daily limits (${REGISTERED_DAILY_LIMITS[feature]}/day).`;
+    return `You have used all ${limit} free Guest study questions for today across all modes. Sign in with Google for up to ${REGISTERED_DAILY_TOTAL_LIMIT} study questions per day.`;
   }
-  return `You have reached today's daily limit for ${label} (${limit}/${limit}). Your quota resets at midnight UTC.`;
+  return `You have reached today's daily limit of ${limit} study questions across all modes (${limit}/${limit}). Your quota resets at midnight UTC.`;
 }
 
 export async function getDailyQuotaSummary(
@@ -425,20 +428,21 @@ export async function consumeDailyFeatureQuota(
   nowProvider: () => Date = () => new Date()
 ): Promise<QuotaCheckResult> {
   const tier: QuotaTier = authUser.isAnonymous ? 'guest' : 'google';
-  const limits = getDailyLimitsForTier(tier);
-  const maxAttempts = 4;
+  const totalLimit = getDailyTotalLimitForTier(tier);
+  const maxAttempts = 8;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const now = nowProvider();
     const dateKey = getUtcDateKey(now);
     const existing = await store.getUsage(authUser.uid, dateKey, authUser.idToken);
     const currentCounts = existing ? existing.counts : zeroUsageCounts();
+    const currentTotal = sumUsageCounts(currentCounts);
 
-    if (currentCounts[feature] >= limits[feature]) {
+    if (currentTotal >= totalLimit) {
       return {
         allowed: false,
         summary: buildQuotaSummary(tier, dateKey, currentCounts, now),
-        errorMessage: formatQuotaExceededMessage(tier, feature, limits[feature]),
+        errorMessage: formatQuotaExceededMessage(tier, feature, totalLimit),
       };
     }
 
@@ -460,6 +464,122 @@ export async function consumeDailyFeatureQuota(
   }
 
   throw new QuotaServiceUnavailableError(
-    'Unable to reserve daily usage quota due to concurrent requests. Please try again.'
+    'Unable to verify daily usage quota due to concurrent requests. Please try again.'
   );
+}
+
+export interface StudyQuotaReservation {
+  allowed: boolean;
+  summary: DailyQuotaSummary;
+  errorMessage?: string;
+  commit: () => Promise<QuotaCheckResult>;
+  release: () => void;
+}
+
+/**
+ * Coordinates per-UID in-flight study requests on this server so concurrent requests
+ * near the 10 (guest) or 25 (Google) daily boundary cannot race past the limit,
+ * while ensuring failed AI calls or rejected solves are released without consuming
+ * persistent Firestore quota.
+ */
+export class StudyQuotaCoordinator {
+  private readonly pendingByKey = new Map<string, number>();
+  private readonly locksByKey = new Map<string, Promise<void>>();
+
+  private async withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locksByKey.get(key) ?? Promise.resolve();
+    let releaseLock!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => current);
+    this.locksByKey.set(key, chained);
+
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+      if (this.locksByKey.get(key) === chained) {
+        this.locksByKey.delete(key);
+      }
+    }
+  }
+
+  async reserve(
+    authUser: QuotaAuthContext,
+    feature: StudyFeature,
+    store: DailyQuotaStore = getDefaultQuotaStore(),
+    nowProvider: () => Date = () => new Date()
+  ): Promise<StudyQuotaReservation> {
+    const now = nowProvider();
+    const dateKey = getUtcDateKey(now);
+    const tier: QuotaTier = authUser.isAnonymous ? 'guest' : 'google';
+    const totalLimit = getDailyTotalLimitForTier(tier);
+    const key = `${authUser.uid}:${dateKey}`;
+
+    return this.withKeyLock(key, async () => {
+      const existing = await store.getUsage(authUser.uid, dateKey, authUser.idToken);
+      const currentCounts = existing ? existing.counts : zeroUsageCounts();
+      const persistedTotal = sumUsageCounts(currentCounts);
+      const pending = this.pendingByKey.get(key) ?? 0;
+
+      if (persistedTotal + pending >= totalLimit) {
+        return {
+          allowed: false,
+          summary: buildQuotaSummary(tier, dateKey, currentCounts, now),
+          errorMessage: formatQuotaExceededMessage(tier, feature, totalLimit),
+          commit: async () => ({
+            allowed: false,
+            summary: buildQuotaSummary(tier, dateKey, currentCounts, now),
+            errorMessage: formatQuotaExceededMessage(tier, feature, totalLimit),
+          }),
+          release: () => {},
+        };
+      }
+
+      this.pendingByKey.set(key, pending + 1);
+      let settled = false;
+
+      const release = () => {
+        if (settled) return;
+        settled = true;
+        const currentPending = this.pendingByKey.get(key) ?? 0;
+        if (currentPending <= 1) {
+          this.pendingByKey.delete(key);
+        } else {
+          this.pendingByKey.set(key, currentPending - 1);
+        }
+      };
+
+      const commit = async (): Promise<QuotaCheckResult> => {
+        return this.withKeyLock(key, async () => {
+          try {
+            return await consumeDailyFeatureQuota(authUser, feature, store, nowProvider);
+          } finally {
+            release();
+          }
+        });
+      };
+
+      return {
+        allowed: true,
+        summary: buildQuotaSummary(tier, dateKey, currentCounts, now),
+        commit,
+        release,
+      };
+    });
+  }
+}
+
+const defaultQuotaCoordinator = new StudyQuotaCoordinator();
+
+export function reserveStudyQuotaSlot(
+  authUser: QuotaAuthContext,
+  feature: StudyFeature,
+  store: DailyQuotaStore = getDefaultQuotaStore(),
+  nowProvider: () => Date = () => new Date(),
+  coordinator: StudyQuotaCoordinator = defaultQuotaCoordinator
+): Promise<StudyQuotaReservation> {
+  return coordinator.reserve(authUser, feature, store, nowProvider);
 }

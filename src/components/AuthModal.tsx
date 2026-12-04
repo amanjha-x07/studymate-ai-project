@@ -19,6 +19,7 @@ interface AuthModalProps {
   onClose: () => void;
   onContinueWithGoogle: () => Promise<void>;
   onClearError: () => void;
+  onOpenPrivacy?: () => void;
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -30,6 +31,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onClose,
   onContinueWithGoogle,
   onClearError,
+  onOpenPrivacy,
 }) => {
   const [mode, setMode] = useState<AuthModalMode>(initialMode);
 
@@ -194,6 +196,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               Continue in Guest Mode
             </button>
           </div>
+
+          {onOpenPrivacy && (
+            <div className="border-t border-slate-100 pt-2.5 text-center">
+              <button
+                type="button"
+                onClick={onOpenPrivacy}
+                className="inline-flex min-h-[38px] items-center justify-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-500 underline-offset-2 transition-colors hover:bg-slate-50 hover:text-blue-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                Privacy &amp; Data Handling Notice
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

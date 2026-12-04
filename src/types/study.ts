@@ -117,6 +117,9 @@ export interface DailyQuotaSummary {
   dateKey: string;
   resetAtUtc: string;
   imageSolvingAllowed: boolean;
+  totalLimit: number;
+  totalUsed: number;
+  totalRemaining: number;
   limits: FeatureUsageCounts;
   used: FeatureUsageCounts;
   remaining: FeatureUsageCounts;

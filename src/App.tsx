@@ -6,16 +6,23 @@ import { BottomComposer } from './components/BottomComposer';
 import { ChatSidebar } from './components/ChatSidebar';
 import { ConversationStream } from './components/ConversationStream';
 import { Header } from './components/Header';
+import { PrivacyNoticeModal } from './components/PrivacyNoticeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { WelcomeView } from './components/WelcomeView';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
-import { loadGuestConceptMastery, saveGuestConceptMastery } from './lib/adaptiveEngine';
+import { AccountDeletionBlockedError, isAccountWriteBlocked } from './lib/accountDataDeletion';
+import {
+  clearGuestConceptMastery,
+  loadGuestConceptMastery,
+  saveGuestConceptMastery,
+} from './lib/adaptiveEngine';
+import { classifyAuthTransition, clearTransientUserState } from './lib/sessionCleanup';
 import {
   appendMessageToChat,
   createChatWithMessages,
   deleteUserChat,
   deriveChatTitleFromInput,
-  loadChatMessages,
+  loadSavedChatWithGuard,
   renameUserChat,
   replaceUserMessageAndTruncateInChat,
   subscribeUserChats,
@@ -253,11 +260,19 @@ function StudyWorkspace({
     authBusy,
     authError,
     profileReady,
+    accountDeletionStatus,
+    accountDeletionError,
+    isDeletionGuardActive,
     ensureGuestSession,
     signInWithGoogle,
     signOutUser,
+    deleteGoogleAccount,
     clearAuthError,
+    clearAccountDeletionError,
   } = useAuth();
+
+  const deletionBlocking =
+    isDeletionGuardActive || (user ? isAccountWriteBlocked(user.uid) : false);
 
   // Sidebar & modal UI state
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
@@ -265,6 +280,8 @@ function StudyWorkspace({
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('signin');
+  const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
+  const [accountDeletedNotice, setAccountDeletedNotice] = useState(false);
 
   // Composer state
   const [inputText, setInputText] = useState('');
@@ -351,6 +368,7 @@ function StudyWorkspace({
     }
 
     let cancelled = false;
+    setQuotaSummary(null);
     void getApiJson<DailyQuotaSummary>(
       '/api/study/quota',
       'Unable to load daily usage limits'
@@ -374,35 +392,65 @@ function StudyWorkspace({
     }
   }, [isGoogleUser]);
 
+  // Immediately invalidate in-flight AI turns and guest migrations whenever deletion guard engages
+  useEffect(() => {
+    if (!deletionBlocking) return;
+    activeConversationNonceRef.current += 1;
+    submitLockRef.current = false;
+    pendingGuestMigrationRef.current = null;
+    lastRetryRef.current = null;
+    setIsSending(false);
+  }, [deletionBlocking]);
+
   // Subscribe to Firestore saved chats when authenticated with verified Google account
   useEffect(() => {
     const currentUid = user?.uid ?? null;
     const prevUid = prevUserIdRef.current;
     const wasGoogle = prevIsGoogleUserRef.current;
 
-    if (prevUid !== currentUid) {
-      const keepGuestUpgradeSession = Boolean(
-        isGoogleUser && !wasGoogle && pendingGuestMigrationRef.current
-      );
-      prevUserIdRef.current = currentUid;
-      if (!keepGuestUpgradeSession) {
-        activeConversationNonceRef.current += 1;
-        submitLockRef.current = false;
-        setActiveChatId(null);
-        setMessages([]);
-        setChatApiHistory([]);
-        setIsSending(false);
-        setRequestError(null);
-        setPracticeTopic(null);
-        lastRetryRef.current = null;
-      } else {
-        setActiveChatId(null);
-      }
-    }
+    const transition = classifyAuthTransition({
+      prevUid,
+      currentUid,
+      wasGoogle,
+      isGoogleUser,
+      hasPendingGuestMigration: Boolean(pendingGuestMigrationRef.current),
+      deletionBlocking,
+    });
 
+    prevUserIdRef.current = currentUid;
     prevIsGoogleUserRef.current = isGoogleUser;
 
-    if (!authReady || !user || !isGoogleUser || !profileReady) {
+    if (transition === 'reset') {
+      activeConversationNonceRef.current += 1;
+      submitLockRef.current = false;
+      pendingGuestMigrationRef.current = null;
+      lastRetryRef.current = null;
+      clearTransientUserState({
+        setActiveChatId,
+        setSavedChats,
+        setChatsLoading,
+        setLoadingSavedChat,
+        setMessages,
+        setChatApiHistory,
+        setInputText,
+        setAttachedImage,
+        setModeOverride,
+        setLastTopicContext,
+        setIsSending,
+        setSendingFeature,
+        setRequestError,
+        setComposerError,
+        setPracticeTopic,
+        setPracticeTopicDraft,
+        setPracticeTopicError,
+        setQuotaSummary,
+        setMasteryRecords,
+      });
+    } else if (transition === 'guest-upgrade') {
+      setActiveChatId(null);
+    }
+
+    if (!authReady || !user || !isGoogleUser || !profileReady || deletionBlocking) {
       setSavedChats([]);
       setChatsLoading(false);
       return;
@@ -422,11 +470,20 @@ function StudyWorkspace({
     );
 
     return unsubscribe;
-  }, [authReady, user, isGoogleUser, profileReady]);
+  }, [authReady, user, isGoogleUser, profileReady, deletionBlocking]);
 
   // Migrate pending guest conversation to Firestore once Google profile is ready
   useEffect(() => {
-    if (!authReady || !user || !isGoogleUser || !profileReady || isSending || activeChatId) {
+    if (
+      !authReady ||
+      !user ||
+      !isGoogleUser ||
+      !profileReady ||
+      isSending ||
+      activeChatId ||
+      deletionBlocking ||
+      isAccountWriteBlocked(user.uid)
+    ) {
       return;
     }
     const pending = pendingGuestMigrationRef.current;
@@ -457,6 +514,7 @@ function StudyWorkspace({
       })),
     })
       .then((created) => {
+        if (isAccountWriteBlocked(user.uid)) return;
         setActiveChatId(created.chatId);
         setMessages((prev) =>
           prev.map((m, idx) =>
@@ -467,7 +525,7 @@ function StudyWorkspace({
       .catch((err) => {
         console.error('Failed to migrate guest conversation:', getSafeErrorLogInfo(err));
       });
-  }, [authReady, user, isGoogleUser, profileReady, isSending, activeChatId]);
+  }, [authReady, user, isGoogleUser, profileReady, isSending, activeChatId, deletionBlocking]);
 
   // Subscribe to concept mastery (and migrate guest concept mastery upon Google sign-in)
   useEffect(() => {
@@ -476,11 +534,21 @@ function StudyWorkspace({
       setMasteryRecords(loadGuestConceptMastery());
       return;
     }
-    if (!profileReady) return;
+    if (!profileReady || deletionBlocking || isAccountWriteBlocked(user.uid)) {
+      if (
+        deletionBlocking ||
+        isAccountWriteBlocked(user.uid) ||
+        !pendingGuestMigrationRef.current
+      ) {
+        setMasteryRecords([]);
+      }
+      return;
+    }
 
     const unsubscribe = subscribeConceptMastery(
       user.uid,
       (records) => {
+        if (isAccountWriteBlocked(user.uid)) return;
         setMasteryRecords(records);
 
         const pending = pendingGuestMigrationRef.current;
@@ -495,7 +563,7 @@ function StudyWorkspace({
             return !existing || existing.attempts === 0;
           });
 
-          if (candidates.length > 0) {
+          if (candidates.length > 0 && !isAccountWriteBlocked(user.uid)) {
             void Promise.all(
               candidates.map((rec) =>
                 saveConceptPerformance(user.uid, rec).catch((err) => {
@@ -507,8 +575,8 @@ function StudyWorkspace({
               )
             );
           }
-          saveGuestConceptMastery([]);
         }
+        clearGuestConceptMastery();
       },
       (err) => {
         console.error('Concept mastery subscription failed:', getSafeErrorLogInfo(err));
@@ -516,10 +584,13 @@ function StudyWorkspace({
     );
 
     return unsubscribe;
-  }, [authReady, user, isGoogleUser, profileReady]);
+  }, [authReady, user, isGoogleUser, profileReady, deletionBlocking]);
 
   const handleSaveConceptRecord = useCallback(
     async (record: ConceptPerformance) => {
+      if (deletionBlocking || (user && isAccountWriteBlocked(user.uid))) {
+        return;
+      }
       setMasteryRecords((prev) => {
         const filtered = prev.filter((r) => r.conceptKey !== record.conceptKey);
         const next = [record, ...filtered].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -529,7 +600,7 @@ function StudyWorkspace({
         return next;
       });
 
-      if (user && isGoogleUser && profileReady) {
+      if (user && isGoogleUser && profileReady && !isAccountWriteBlocked(user.uid)) {
         try {
           await saveConceptPerformance(user.uid, record);
         } catch (err) {
@@ -537,11 +608,14 @@ function StudyWorkspace({
         }
       }
     },
-    [user, isGoogleUser, profileReady]
+    [user, isGoogleUser, profileReady, deletionBlocking]
   );
 
   const handleClearTopicMastery = useCallback(
     async (subjectTopic: string) => {
+      if (deletionBlocking || (user && isAccountWriteBlocked(user.uid))) {
+        return;
+      }
       const norm = subjectTopic.trim().toLowerCase();
       const snapshot = masteryRecords;
       setMasteryRecords((prev) => {
@@ -552,7 +626,7 @@ function StudyWorkspace({
         return next;
       });
 
-      if (user && isGoogleUser && profileReady) {
+      if (user && isGoogleUser && profileReady && !isAccountWriteBlocked(user.uid)) {
         try {
           await clearTopicConceptMastery(user.uid, snapshot, subjectTopic);
         } catch (err) {
@@ -560,7 +634,7 @@ function StudyWorkspace({
         }
       }
     },
-    [masteryRecords, user, isGoogleUser, profileReady]
+    [masteryRecords, user, isGoogleUser, profileReady, deletionBlocking]
   );
 
   const executeStudyTurn = useCallback(
@@ -574,7 +648,17 @@ function StudyWorkspace({
         savedCountBeforeAssistant,
       } = params;
 
+      if (deletionBlocking || (user && isAccountWriteBlocked(user.uid))) {
+        submitLockRef.current = false;
+        return;
+      }
+
       const turnNonce = activeConversationNonceRef.current;
+      const isTurnAborted = () =>
+        activeConversationNonceRef.current !== turnNonce ||
+        deletionBlocking ||
+        Boolean(user && isAccountWriteBlocked(user.uid));
+
       lastRetryRef.current = params;
       setIsSending(true);
       setSendingFeature(feature);
@@ -594,6 +678,10 @@ function StudyWorkspace({
             },
             'Unable to send message right now'
           );
+
+          if (isTurnAborted()) {
+            return;
+          }
 
           if (payload.quota) {
             setQuotaSummary(payload.quota);
@@ -636,6 +724,9 @@ function StudyWorkspace({
               },
               'Unable to solve this question'
             );
+            if (isTurnAborted()) {
+              return;
+            }
             if (solved.quota) {
               setQuotaSummary(solved.quota);
             }
@@ -666,6 +757,9 @@ function StudyWorkspace({
               },
               'Unable to load explanation'
             );
+            if (isTurnAborted()) {
+              return;
+            }
             if (explained.quota) {
               setQuotaSummary(explained.quota);
             }
@@ -693,6 +787,9 @@ function StudyWorkspace({
               },
               'Unable to generate smart notes'
             );
+            if (isTurnAborted()) {
+              return;
+            }
             if (notes.quota) {
               setQuotaSummary(notes.quota);
             }
@@ -720,6 +817,9 @@ function StudyWorkspace({
               },
               'Unable to generate practice quiz'
             );
+            if (isTurnAborted()) {
+              return;
+            }
             if (quiz.quota) {
               setQuotaSummary(quiz.quota);
             }
@@ -737,7 +837,7 @@ function StudyWorkspace({
           }
         }
 
-        if (activeConversationNonceRef.current !== turnNonce) {
+        if (isTurnAborted()) {
           return;
         }
 
@@ -748,7 +848,14 @@ function StudyWorkspace({
           { role: 'model', text: assistantTextForHistory },
         ]);
 
-        if (user && isGoogleUser && profileReady && persistedChatId) {
+        if (
+          user &&
+          isGoogleUser &&
+          profileReady &&
+          persistedChatId &&
+          !deletionBlocking &&
+          !isAccountWriteBlocked(user.uid)
+        ) {
           try {
             const savedAssistantMsgId = await appendMessageToChat({
               uid: user.uid,
@@ -777,7 +884,7 @@ function StudyWorkspace({
           }
         }
       } catch (err: unknown) {
-        if (activeConversationNonceRef.current !== turnNonce) {
+        if (isTurnAborted()) {
           return;
         }
         if (isQuotaLimitError(err) && err.quota) {
@@ -800,7 +907,7 @@ function StudyWorkspace({
         }
       }
     },
-    [language, learningMode, user, isGoogleUser, profileReady, nextClientMsgId]
+    [language, learningMode, user, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
   );
 
   const submitPrompt = useCallback(
@@ -809,7 +916,9 @@ function StudyWorkspace({
       image?: ImageAttachment,
       explicitFeature?: StudyFeature
     ) => {
-      if (submitLockRef.current || isSending || loadingSavedChat) return;
+      if (submitLockRef.current || isSending || loadingSavedChat || deletionBlocking) return;
+      if (user && isAccountWriteBlocked(user.uid)) return;
+      setAccountDeletedNotice(false);
       const trimmed = normalizeTopicInput(rawText);
       if (!trimmed && !image) return;
 
@@ -920,7 +1029,13 @@ function StudyWorkspace({
         : prevCount;
       let countAfterUser = persistedTotalSoFar + 1;
 
-      if (user && isGoogleUser && profileReady) {
+      if (
+        user &&
+        isGoogleUser &&
+        profileReady &&
+        !deletionBlocking &&
+        !isAccountWriteBlocked(user.uid)
+      ) {
         try {
           if (!targetChatId) {
             const created = await createChatWithMessages({
@@ -1009,6 +1124,7 @@ function StudyWorkspace({
       isGoogleUser,
       profileReady,
       language,
+      deletionBlocking,
       ensureGuestSession,
       executeStudyTurn,
       nextClientMsgId,
@@ -1019,6 +1135,9 @@ function StudyWorkspace({
     async (messageId: string, editedRawText: string): Promise<string | null> => {
       if (submitLockRef.current || isSending || loadingSavedChat) {
         return 'Please wait for the current response to finish before editing.';
+      }
+      if (deletionBlocking || (user && isAccountWriteBlocked(user.uid))) {
+        return 'Account deletion is active. Complete or cancel account deletion before editing messages.';
       }
       if (!authReady) {
         return 'Checking your session. Please try again in a moment.';
@@ -1072,7 +1191,13 @@ function StudyWorkspace({
         ? persistedTotalBeforeEdit + 1
         : prepared.editedIndex + 1;
 
-      if (user && isGoogleUser && profileReady) {
+      if (
+        user &&
+        isGoogleUser &&
+        profileReady &&
+        !deletionBlocking &&
+        !isAccountWriteBlocked(user.uid)
+      ) {
         try {
           if (targetChatId) {
             const newFirestoreMsgId = await replaceUserMessageAndTruncateInChat({
@@ -1173,6 +1298,7 @@ function StudyWorkspace({
       user,
       isGoogleUser,
       profileReady,
+      deletionBlocking,
       ensureGuestSession,
       executeStudyTurn,
     ]
@@ -1199,8 +1325,9 @@ function StudyWorkspace({
 
   const handleSelectSavedChat = useCallback(
     async (chatId: string) => {
-      if (!user || !isGoogleUser) return;
-      activeConversationNonceRef.current += 1;
+      if (!user || !isGoogleUser || deletionBlocking || isAccountWriteBlocked(user.uid)) return;
+      const selectionNonce = activeConversationNonceRef.current + 1;
+      activeConversationNonceRef.current = selectionNonce;
       submitLockRef.current = false;
       setLoadingSavedChat(true);
       setIsSending(false);
@@ -1212,7 +1339,14 @@ function StudyWorkspace({
       lastRetryRef.current = null;
 
       try {
-        const loadedMessages = await loadChatMessages(user.uid, chatId);
+        const loadedMessages = await loadSavedChatWithGuard(user.uid, chatId);
+        if (
+          activeConversationNonceRef.current !== selectionNonce ||
+          deletionBlocking ||
+          isAccountWriteBlocked(user.uid)
+        ) {
+          return;
+        }
         setActiveChatId(chatId);
         setMessages(loadedMessages);
         setChatApiHistory(
@@ -1222,6 +1356,14 @@ function StudyWorkspace({
           }))
         );
       } catch (err: unknown) {
+        if (
+          err instanceof AccountDeletionBlockedError ||
+          activeConversationNonceRef.current !== selectionNonce ||
+          deletionBlocking ||
+          isAccountWriteBlocked(user.uid)
+        ) {
+          return;
+        }
         console.error('Failed to load saved chat:', getSafeErrorLogInfo(err));
         setRequestError(
           formatUserFacingError(
@@ -1230,29 +1372,35 @@ function StudyWorkspace({
           )
         );
       } finally {
-        setLoadingSavedChat(false);
+        if (
+          activeConversationNonceRef.current === selectionNonce ||
+          deletionBlocking ||
+          isAccountWriteBlocked(user.uid)
+        ) {
+          setLoadingSavedChat(false);
+        }
       }
     },
-    [user, isGoogleUser]
+    [user, isGoogleUser, deletionBlocking]
   );
 
   const handleRenameSavedChat = useCallback(
     async (chatId: string, newTitle: string) => {
-      if (!user || !isGoogleUser) return;
+      if (!user || !isGoogleUser || deletionBlocking || isAccountWriteBlocked(user.uid)) return;
       await renameUserChat(user.uid, chatId, newTitle);
     },
-    [user, isGoogleUser]
+    [user, isGoogleUser, deletionBlocking]
   );
 
   const handleDeleteSavedChat = useCallback(
     async (chatId: string) => {
-      if (!user || !isGoogleUser) return;
+      if (!user || !isGoogleUser || deletionBlocking || isAccountWriteBlocked(user.uid)) return;
       await deleteUserChat(user.uid, chatId);
       if (activeChatId === chatId) {
         handleNewChat();
       }
     },
-    [user, isGoogleUser, activeChatId, handleNewChat]
+    [user, isGoogleUser, activeChatId, handleNewChat, deletionBlocking]
   );
 
   const handleOpenPracticeFromNav = useCallback(() => {
@@ -1273,6 +1421,7 @@ function StudyWorkspace({
   }, []);
 
   const handleContinueWithGoogle = useCallback(async () => {
+    if (deletionBlocking) return;
     if (isGuest) {
       pendingGuestMigrationRef.current = {
         messages: messages.slice(),
@@ -1286,12 +1435,60 @@ function StudyWorkspace({
 
     const ok = await signInWithGoogle(language, learningMode);
     if (ok) {
+      setAccountDeletedNotice(false);
       setComposerError(null);
       setAuthModalOpen(false);
     } else {
       pendingGuestMigrationRef.current = null;
     }
-  }, [isGuest, messages, masteryRecords, signInWithGoogle, language, learningMode]);
+  }, [isGuest, messages, masteryRecords, signInWithGoogle, language, learningMode, deletionBlocking]);
+
+  const handleSignOut = useCallback(async () => {
+    setMobileSidebarOpen(false);
+    const ok = await signOutUser();
+    if (!ok) {
+      if (messages.length > 0) {
+        setRequestError('Unable to sign out right now. Please try again.');
+      } else {
+        setComposerError('Unable to sign out right now. Please try again.');
+      }
+    }
+  }, [signOutUser, messages.length]);
+
+  const handleDeleteAccount = useCallback(async () => {
+    activeConversationNonceRef.current += 1;
+    submitLockRef.current = false;
+    pendingGuestMigrationRef.current = null;
+    lastRetryRef.current = null;
+    setIsSending(false);
+
+    const outcome = await deleteGoogleAccount();
+    if (outcome.status === 'deleted') {
+      clearTransientUserState({
+        setActiveChatId,
+        setSavedChats,
+        setChatsLoading,
+        setLoadingSavedChat,
+        setMessages,
+        setChatApiHistory,
+        setInputText,
+        setAttachedImage,
+        setModeOverride,
+        setLastTopicContext,
+        setIsSending,
+        setSendingFeature,
+        setRequestError,
+        setComposerError,
+        setPracticeTopic,
+        setPracticeTopicDraft,
+        setPracticeTopicError,
+        setQuotaSummary,
+        setMasteryRecords,
+      });
+      setSettingsModalOpen(false);
+      setAccountDeletedNotice(true);
+    }
+  }, [deleteGoogleAccount]);
 
   const handleToggleSidebar = useCallback(() => {
     if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
@@ -1325,9 +1522,7 @@ function StudyWorkspace({
       setSettingsModalOpen(true);
     },
     onSignOut: () => {
-      setMobileSidebarOpen(false);
-      pendingGuestMigrationRef.current = null;
-      void signOutUser();
+      void handleSignOut();
     },
   };
 
@@ -1382,6 +1577,25 @@ function StudyWorkspace({
 
         {/* Scrollable Content Viewport */}
         <main className="print-layout-body min-h-0 flex-1 overflow-y-auto">
+          {accountDeletedNotice && (
+            <div className="mx-auto mt-3 w-full max-w-3xl px-3 sm:px-6">
+              <div
+                role="status"
+                className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
+              >
+                <span>
+                  Your Google account and saved study data (profile, saved chats, and concept mastery) have been permanently deleted.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAccountDeletedNotice(false)}
+                  className="shrink-0 rounded-lg px-2 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           {inPracticeView ? (
             <div className="mx-auto w-full max-w-5xl space-y-5 px-3 py-5 sm:px-6 sm:py-7">
               <form
@@ -1433,7 +1647,7 @@ function StudyWorkspace({
                 language={language}
                 masteryRecords={masteryRecords}
                 isSignedIn={isGoogleUser}
-                canCallApi={Boolean(authReady && user)}
+                canCallApi={Boolean(authReady && user && !deletionBlocking)}
                 onQuotaUpdated={setQuotaSummary}
                 onSaveConceptRecord={handleSaveConceptRecord}
                 onClearTopicMastery={handleClearTopicMastery}
@@ -1450,7 +1664,10 @@ function StudyWorkspace({
               />
             </div>
           ) : messages.length === 0 && !loadingSavedChat ? (
-            <WelcomeView onSelectPrompt={(prompt) => void submitPrompt(prompt)} />
+            <WelcomeView
+              onSelectPrompt={(prompt) => void submitPrompt(prompt)}
+              onOpenPrivacy={() => setPrivacyModalOpen(true)}
+            />
           ) : (
             <ConversationStream
               messages={messages}
@@ -1461,7 +1678,7 @@ function StudyWorkspace({
               isLoadingChat={loadingSavedChat}
               error={requestError}
               onRetryLast={() => {
-                if (submitLockRef.current || isSending) return;
+                if (submitLockRef.current || isSending || deletionBlocking) return;
                 if (lastRetryRef.current) {
                   submitLockRef.current = true;
                   void executeStudyTurn(lastRetryRef.current);
@@ -1510,7 +1727,7 @@ function StudyWorkspace({
               }
             }}
             learningMode={learningMode}
-            isBusy={isSending || loadingSavedChat}
+            isBusy={isSending || loadingSavedChat || deletionBlocking}
             canUploadImage={isGoogleUser}
             quotaSummary={quotaSummary}
             hasConversationHistory={messages.length > 0}
@@ -1531,11 +1748,15 @@ function StudyWorkspace({
         user={user}
         isGoogleUser={isGoogleUser}
         quotaSummary={quotaSummary}
+        accountDeletionStatus={accountDeletionStatus}
+        accountDeletionError={accountDeletionError}
         onLanguageChange={(nextLang) => {
+          if (deletionBlocking) return;
           setComposerError(null);
           onLanguageChange(nextLang);
         }}
         onLearningModeChange={(mode) => {
+          if (deletionBlocking) return;
           setComposerError(null);
           onLearningModeStateChange(mode);
           if (mode === 'adaptive') {
@@ -1544,7 +1765,10 @@ function StudyWorkspace({
           }
         }}
         onOpenAuth={handleOpenAuth}
-        onSignOut={() => void signOutUser()}
+        onSignOut={() => void handleSignOut()}
+        onDeleteAccount={handleDeleteAccount}
+        onClearAccountDeletionError={clearAccountDeletionError}
+        onOpenPrivacy={() => setPrivacyModalOpen(true)}
         onClose={() => setSettingsModalOpen(false)}
       />
 
@@ -1561,6 +1785,13 @@ function StudyWorkspace({
         onClose={() => setAuthModalOpen(false)}
         onContinueWithGoogle={handleContinueWithGoogle}
         onClearError={clearAuthError}
+        onOpenPrivacy={() => setPrivacyModalOpen(true)}
+      />
+
+      {/* Privacy & Data Handling Notice Modal */}
+      <PrivacyNoticeModal
+        isOpen={privacyModalOpen}
+        onClose={() => setPrivacyModalOpen(false)}
       />
     </div>
   );

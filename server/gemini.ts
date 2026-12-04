@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Content, Part } from '@google/genai';
 import { verifyMathSolution, type VerificationSpec } from './mathVerifier.ts';
@@ -181,53 +182,85 @@ async function withRetry<T>(
   }
 }
 
-// In-flight deduplication and short-TTL response cache to avoid wasting RPM quota
-const inFlightOperations = new Map<string, Promise<unknown>>();
-const STUDY_CACHE_TTL_MS = 5 * 60 * 1000;
-const STUDY_CACHE_MAX_ENTRIES = 50;
-const studyResultCache = new Map<string, { expiresAt: number; value: unknown }>();
+// Cross-request result caching is disabled to prevent any cross-user data reuse
+// or post-request retention of user prompts, history, mastery context, or images.
+export const STUDY_RESPONSE_CACHE_ENABLED = false;
 
-async function runDeduplicated<T>(
-  key: string,
-  operation: () => Promise<T>,
-  useCache = false
-): Promise<T> {
-  if (useCache) {
-    const cached = studyResultCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.value as T;
-    }
-    if (cached) {
-      studyResultCache.delete(key);
-    }
+const SAFE_SCOPE_UID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function normalizeCacheScopeUid(userId?: string): string | null {
+  if (typeof userId !== 'string') {
+    return null;
   }
+  const trimmed = userId.trim();
+  return SAFE_SCOPE_UID_PATTERN.test(trimmed) ? trimmed : null;
+}
 
-  const existing = inFlightOperations.get(key);
-  if (existing) {
-    return existing as Promise<T>;
+export function buildStudyOperationKey(
+  feature: 'explain' | 'solve' | 'notes' | 'adaptive',
+  userId: string | undefined,
+  canonicalPayload: unknown
+): string | null {
+  const scopeUid = normalizeCacheScopeUid(userId);
+  if (!scopeUid) {
+    return null;
   }
+  const serialized = JSON.stringify([feature, scopeUid, canonicalPayload]);
+  const digest = createHash('sha256').update(serialized).digest('hex');
+  return `${feature}:${scopeUid}:${digest}`;
+}
 
-  const promise = (async () => {
-    try {
-      const result = await operation();
-      if (useCache) {
-        if (studyResultCache.size >= STUDY_CACHE_MAX_ENTRIES) {
-          const oldestKey = studyResultCache.keys().next().value;
-          if (oldestKey) studyResultCache.delete(oldestKey);
-        }
-        studyResultCache.set(key, {
-          expiresAt: Date.now() + STUDY_CACHE_TTL_MS,
-          value: result,
-        });
+export interface InFlightDeduplicator {
+  runUserScopedInFlight<T>(key: string | null, operation: () => Promise<T>): Promise<T>;
+  getInFlightCount(): number;
+}
+
+export function createInFlightDeduplicator(): InFlightDeduplicator {
+  const inFlightOperations = new Map<string, Promise<unknown>>();
+
+  return {
+    async runUserScopedInFlight<T>(
+      key: string | null,
+      operation: () => Promise<T>
+    ): Promise<T> {
+      // Fail closed: if no valid UID-scoped key exists, never share in-flight promises.
+      if (!key) {
+        return operation();
       }
-      return result;
-    } finally {
-      inFlightOperations.delete(key);
-    }
-  })();
 
-  inFlightOperations.set(key, promise);
-  return promise;
+      const existing = inFlightOperations.get(key);
+      if (existing) {
+        return existing as Promise<T>;
+      }
+
+      const promise = (async () => {
+        try {
+          return await operation();
+        } finally {
+          inFlightOperations.delete(key);
+        }
+      })();
+
+      inFlightOperations.set(key, promise);
+      return promise;
+    },
+    getInFlightCount(): number {
+      return inFlightOperations.size;
+    },
+  };
+}
+
+const defaultInFlightDeduplicator = createInFlightDeduplicator();
+
+export type ModelCooldownStateMap = Record<
+  string,
+  { until: number; isRateLimit: boolean; isDailyQuota: boolean }
+>;
+
+export interface StudyRuntimeDeps {
+  getClient?: () => GoogleGenAI;
+  inFlight?: InFlightDeduplicator;
+  modelCooldownState?: ModelCooldownStateMap;
 }
 
 export function formatGeminiError(err: unknown): { status: number; message: string } {
@@ -378,18 +411,19 @@ function parseJsonSafely<T>(rawText: string): T {
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
-const modelCooldownState: Record<
-  string,
-  { until: number; isRateLimit: boolean; isDailyQuota: boolean }
-> = {};
+const defaultModelCooldownState: ModelCooldownStateMap = {};
 
-function recordModelCooldown(model: string, err: unknown) {
+function recordModelCooldown(
+  model: string,
+  err: unknown,
+  cooldownState: ModelCooldownStateMap = defaultModelCooldownState
+) {
   const rateInfo = parseRateLimitDetails(err);
   if (rateInfo.isRateLimit) {
     const cooldownMs = rateInfo.isDailyOrDisabledQuota
       ? 5 * 60 * 1000
       : Math.min(Math.max(rateInfo.retryDelayMs ?? 15_000, 5_000), 60_000);
-    modelCooldownState[model] = {
+    cooldownState[model] = {
       until: Date.now() + cooldownMs,
       isRateLimit: true,
       isDailyQuota: rateInfo.isDailyOrDisabledQuota,
@@ -406,7 +440,7 @@ function recordModelCooldown(model: string, err: unknown) {
     msg.includes('ECONNRESET') ||
     msg.toLowerCase().includes('high demand')
   ) {
-    modelCooldownState[model] = {
+    cooldownState[model] = {
       until: Date.now() + 15_000,
       isRateLimit: false,
       isDailyQuota: false,
@@ -422,7 +456,8 @@ async function generateContentWithFallback(
     responseMimeType?: string;
     responseSchema?: Record<string, unknown>;
   },
-  thinkingLevel: ThinkingLevel = ThinkingLevel.LOW
+  thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
+  cooldownState: ModelCooldownStateMap = defaultModelCooldownState
 ) {
   const isRetryableModelFallback = (err: unknown): boolean => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -439,8 +474,8 @@ async function generateContentWithFallback(
   };
 
   const now = Date.now();
-  const primaryCooldown = modelCooldownState[PRIMARY_MODEL];
-  const fallbackCooldown = modelCooldownState[FALLBACK_MODEL];
+  const primaryCooldown = cooldownState[PRIMARY_MODEL];
+  const fallbackCooldown = cooldownState[FALLBACK_MODEL];
   const primaryInCooldown = (primaryCooldown?.until ?? 0) > now;
   const fallbackInCooldown = (fallbackCooldown?.until ?? 0) > now;
 
@@ -474,7 +509,7 @@ async function generateContentWithFallback(
         }),
       { maxTransientRetries: 1, maxRateLimitRetries: 1 }
     ).catch((err) => {
-      recordModelCooldown(FALLBACK_MODEL, err);
+      recordModelCooldown(FALLBACK_MODEL, err, cooldownState);
       throw err;
     });
   }
@@ -497,7 +532,7 @@ async function generateContentWithFallback(
     if (!isRetryableModelFallback(err)) {
       throw err;
     }
-    recordModelCooldown(PRIMARY_MODEL, err);
+    recordModelCooldown(PRIMARY_MODEL, err, cooldownState);
 
     if (fallbackInCooldown) {
       throw err;
@@ -514,7 +549,7 @@ async function generateContentWithFallback(
         { maxTransientRetries: 1, maxRateLimitRetries: 1 }
       );
     } catch (fallbackErr: unknown) {
-      recordModelCooldown(FALLBACK_MODEL, fallbackErr);
+      recordModelCooldown(FALLBACK_MODEL, fallbackErr, cooldownState);
       throw fallbackErr;
     }
   }
@@ -613,7 +648,8 @@ async function generateQuizStreamWithFallback(
     responseSchema?: Record<string, unknown>;
   },
   thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
-  streamLimits = { timeoutMs: 30_000, maxChars: 28_000, maxSingleStringLength: 6_000 }
+  streamLimits = { timeoutMs: 30_000, maxChars: 28_000, maxSingleStringLength: 6_000 },
+  cooldownState: ModelCooldownStateMap = defaultModelCooldownState
 ): Promise<StreamedContentResult> {
   const isRetryableModelFallback = (err: unknown): boolean => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -630,8 +666,8 @@ async function generateQuizStreamWithFallback(
   };
 
   const now = Date.now();
-  const primaryCooldown = modelCooldownState[PRIMARY_MODEL];
-  const fallbackCooldown = modelCooldownState[FALLBACK_MODEL];
+  const primaryCooldown = cooldownState[PRIMARY_MODEL];
+  const fallbackCooldown = cooldownState[FALLBACK_MODEL];
   const primaryInCooldown = (primaryCooldown?.until ?? 0) > now;
   const fallbackInCooldown = (fallbackCooldown?.until ?? 0) > now;
 
@@ -664,7 +700,7 @@ async function generateQuizStreamWithFallback(
         streamLimits
       );
     } catch (err) {
-      recordModelCooldown(FALLBACK_MODEL, err);
+      recordModelCooldown(FALLBACK_MODEL, err, cooldownState);
       throw err;
     }
   }
@@ -685,7 +721,7 @@ async function generateQuizStreamWithFallback(
     if (!isRetryableModelFallback(err)) {
       throw err;
     }
-    recordModelCooldown(PRIMARY_MODEL, err);
+    recordModelCooldown(PRIMARY_MODEL, err, cooldownState);
 
     if (fallbackInCooldown) {
       throw err;
@@ -701,7 +737,7 @@ async function generateQuizStreamWithFallback(
         streamLimits
       );
     } catch (fallbackErr: unknown) {
-      recordModelCooldown(FALLBACK_MODEL, fallbackErr);
+      recordModelCooldown(FALLBACK_MODEL, fallbackErr, cooldownState);
       throw fallbackErr;
     }
   }
@@ -724,123 +760,130 @@ export async function generateExplanation(
   topic: string,
   language: LanguageCode,
   learningMode: LearningModeId,
-  conversationHistory?: SolveHistoryTurn[]
+  conversationHistory?: SolveHistoryTurn[],
+  userId?: string,
+  runtimeDeps?: StudyRuntimeDeps
 ): Promise<ExplainResponse> {
-  const historySig =
-    conversationHistory && conversationHistory.length > 0
-      ? `::hist=${conversationHistory.length}:${conversationHistory[conversationHistory.length - 1]?.text.slice(0, 80) ?? ''}`
-      : '';
-  const dedupeKey = `explain::${topic.trim().toLowerCase()}::${language}::${learningMode}${historySig}`;
-  return runDeduplicated(
-    dedupeKey,
-    async () => {
-      const ai = getClient();
-      const langInstruction = buildLanguageInstruction(language);
-      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-      const contextBlock = formatOptionalConversationContext(conversationHistory);
-      const prompt = [
-        contextBlock,
-        `Student input (topic, concept, or question): "${topic}"\n\nTeach this clearly and thoroughly for a student.`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+  const dedupeKey = buildStudyOperationKey('explain', userId, [
+    topic.trim(),
+    language,
+    learningMode,
+    (conversationHistory ?? []).map((m) => [m.role, m.text]),
+  ]);
+  const inFlight = runtimeDeps?.inFlight ?? defaultInFlightDeduplicator;
+  const resolveClient = runtimeDeps?.getClient ?? getClient;
+  const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-      const response = await generateContentWithFallback(
-        ai,
-        prompt,
-    {
-      systemInstruction: [
-        'You are StudyMate AI, a general-purpose, expert multilingual tutor.',
-        GENERAL_PEDAGOGY_GUIDANCE,
-        langInstruction,
-        modeGuidance,
-        'Break difficult concepts into 4 to 6 clear, progressive steps starting from fundamentals and moving toward deeper concepts. Include a concrete, relatable real-world example, 3 to 4 crisp takeaways, and a Glossary of 4 to 6 key subject-specific vocabulary terms used in your explanation (each with a crisp definition and short context example).',
-      ].join(' '),
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          detectedLanguage: {
-            type: Type.STRING,
-            description: 'Human-readable name of the detected/used response language (e.g., "English", "हिन्दी", "Hinglish", "Español", "தமிழ்").',
-          },
-          title: { type: Type.STRING, description: 'Clear topic title in the target language.' },
-          summary: {
-            type: Type.STRING,
-            description: 'A 2-3 sentence intuitive overview of the topic or direct answer to the question.',
-          },
-          coreExplanation: {
-            type: Type.STRING,
-            description:
-              'A clear, student-friendly explanation starting from basic concepts and building up to advanced ideas, tailored to the chosen learning mode.',
-          },
-          realWorldExample: {
+  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
+    const ai = resolveClient();
+    const langInstruction = buildLanguageInstruction(language);
+    const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+    const contextBlock = formatOptionalConversationContext(conversationHistory);
+    const prompt = [
+      contextBlock,
+      `Student input (topic, concept, or question): "${topic}"\n\nTeach this clearly and thoroughly for a student.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const response = await generateContentWithFallback(
+      ai,
+      prompt,
+      {
+        systemInstruction: [
+            'You are StudyMate AI, a general-purpose, expert multilingual tutor.',
+            GENERAL_PEDAGOGY_GUIDANCE,
+            langInstruction,
+            modeGuidance,
+            'Break difficult concepts into 4 to 6 clear, progressive steps starting from fundamentals and moving toward deeper concepts. Include a concrete, relatable real-world example, 3 to 4 crisp takeaways, and a Glossary of 4 to 6 key subject-specific vocabulary terms used in your explanation (each with a crisp definition and short context example).',
+          ].join(' '),
+          responseMimeType: 'application/json',
+          responseSchema: {
             type: Type.OBJECT,
             properties: {
-              title: { type: Type.STRING },
-              scenario: {
+              detectedLanguage: {
                 type: Type.STRING,
-                description: 'A concrete everyday or practical scenario illustrating the concept.',
+                description: 'Human-readable name of the detected/used response language (e.g., "English", "हिन्दी", "Hinglish", "Español", "தமிழ்").',
               },
-              connection: {
+              title: { type: Type.STRING, description: 'Clear topic title in the target language.' },
+              summary: {
                 type: Type.STRING,
-                description: 'How this scenario directly demonstrates the core idea.',
+                description: 'A 2-3 sentence intuitive overview of the topic or direct answer to the question.',
               },
-            },
-            required: ['title', 'scenario', 'connection'],
-          },
-          steps: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                stepNumber: { type: Type.INTEGER },
-                heading: { type: Type.STRING },
-                detail: { type: Type.STRING },
+              coreExplanation: {
+                type: Type.STRING,
+                description:
+                  'A clear, student-friendly explanation starting from basic concepts and building up to advanced ideas, tailored to the chosen learning mode.',
               },
-              required: ['stepNumber', 'heading', 'detail'],
-            },
-          },
-          keyTakeaways: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          glossary: {
-            type: Type.ARRAY,
-            description:
-              '4 to 6 essential subject-specific vocabulary terms, acronyms, or concepts appearing in this explanation.',
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                term: {
-                  type: Type.STRING,
-                  description: 'Exact key term, acronym, or concept name.',
+              realWorldExample: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  scenario: {
+                    type: Type.STRING,
+                    description: 'A concrete everyday or practical scenario illustrating the concept.',
+                  },
+                  connection: {
+                    type: Type.STRING,
+                    description: 'How this scenario directly demonstrates the core idea.',
+                  },
                 },
-                definition: {
-                  type: Type.STRING,
-                  description: 'Clear, beginner-friendly 1 to 2 sentence definition in the target language.',
-                },
-                contextExample: {
-                  type: Type.STRING,
-                  description: 'Short 1-sentence example showing how the term applies to this topic.',
+                required: ['title', 'scenario', 'connection'],
+              },
+              steps: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    stepNumber: { type: Type.INTEGER },
+                    heading: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                  },
+                  required: ['stepNumber', 'heading', 'detail'],
                 },
               },
-              required: ['term', 'definition', 'contextExample'],
+              keyTakeaways: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              glossary: {
+                type: Type.ARRAY,
+                description:
+                  '4 to 6 essential subject-specific vocabulary terms, acronyms, or concepts appearing in this explanation.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    term: {
+                      type: Type.STRING,
+                      description: 'Exact key term, acronym, or concept name.',
+                    },
+                    definition: {
+                      type: Type.STRING,
+                      description: 'Clear, beginner-friendly 1 to 2 sentence definition in the target language.',
+                    },
+                    contextExample: {
+                      type: Type.STRING,
+                      description: 'Short 1-sentence example showing how the term applies to this topic.',
+                    },
+                  },
+                  required: ['term', 'definition', 'contextExample'],
+                },
+              },
             },
+            required: [
+              'title',
+              'summary',
+              'coreExplanation',
+              'realWorldExample',
+              'steps',
+              'keyTakeaways',
+              'glossary',
+            ],
           },
         },
-        required: [
-          'title',
-          'summary',
-          'coreExplanation',
-          'realWorldExample',
-          'steps',
-          'keyTakeaways',
-          'glossary',
-        ],
-      },
-    }
-  );
+        ThinkingLevel.LOW,
+        cooldownState
+      );
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
@@ -873,9 +916,7 @@ export async function generateExplanation(
         ...parsed,
         glossary: cleanedGlossary,
       };
-    },
-    true
-  );
+  });
 }
 
 interface RawSolvePayload extends SolveResponse {
@@ -1289,53 +1330,56 @@ export async function solveQuestion(
   image: { mimeType: 'image/png' | 'image/jpeg'; data: string } | undefined,
   language: LanguageCode,
   learningMode: LearningModeId,
-  conversationHistory?: SolveHistoryTurn[]
+  conversationHistory?: SolveHistoryTurn[],
+  userId?: string,
+  runtimeDeps?: StudyRuntimeDeps
 ): Promise<SolveResponse> {
-  const imageSig = image
-    ? `${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}`
-    : '';
-  const historySig =
-    conversationHistory && conversationHistory.length > 0
-      ? `::hist=${conversationHistory.length}:${conversationHistory[conversationHistory.length - 1]?.text.slice(0, 80) ?? ''}`
-      : '';
-  const dedupeKey = `solve::${questionText.trim().toLowerCase()}::${language}::${learningMode}::${imageSig}${historySig}`;
+  const dedupeKey = buildStudyOperationKey('solve', userId, [
+    questionText.trim(),
+    image ? [image.mimeType, image.data] : null,
+    language,
+    learningMode,
+    (conversationHistory ?? []).map((m) => [m.role, m.text]),
+  ]);
+  const inFlight = runtimeDeps?.inFlight ?? defaultInFlightDeduplicator;
+  const resolveClient = runtimeDeps?.getClient ?? getClient;
+  const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-  return runDeduplicated(
-    dedupeKey,
-    async () => {
-      const ai = getClient();
-      const langInstruction = buildLanguageInstruction(language);
-      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-      const systemInstruction = buildSolveSystemInstruction(langInstruction, modeGuidance);
+  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
+    const ai = resolveClient();
+    const langInstruction = buildLanguageInstruction(language);
+    const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+    const systemInstruction = buildSolveSystemInstruction(langInstruction, modeGuidance);
 
-  const parts: Part[] = [];
-  if (image) {
-    parts.push({
-      inlineData: {
-        mimeType: image.mimeType,
-        data: image.data,
+    const parts: Part[] = [];
+    if (image) {
+      parts.push({
+        inlineData: {
+          mimeType: image.mimeType,
+          data: image.data,
+        },
+      });
+    }
+
+    const textPrompt = image
+      ? questionText
+        ? `Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions), following these extra student instructions: "${questionText}". If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.`
+        : 'Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions). If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.'
+      : buildContextAwareSolvePrompt(questionText, conversationHistory);
+
+    parts.push({ text: textPrompt });
+
+    const response = await generateContentWithFallback(
+      ai,
+      { role: 'user', parts },
+      {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: SOLVE_RESPONSE_SCHEMA,
       },
-    });
-  }
-
-  const textPrompt = image
-    ? questionText
-      ? `Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions), following these extra student instructions: "${questionText}". If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.`
-      : 'Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions). If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.'
-    : buildContextAwareSolvePrompt(questionText, conversationHistory);
-
-  parts.push({ text: textPrompt });
-
-  const response = await generateContentWithFallback(
-    ai,
-    { role: 'user', parts },
-    {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: SOLVE_RESPONSE_SCHEMA,
-    },
-    ThinkingLevel.MEDIUM
-  );
+      ThinkingLevel.MEDIUM,
+      cooldownState
+    );
 
   const rawText = (response.text ?? '').trim();
   if (!rawText) {
@@ -1397,7 +1441,8 @@ export async function solveQuestion(
           responseMimeType: 'application/json',
           responseSchema: SOLVE_RESPONSE_SCHEMA,
         },
-        ThinkingLevel.MEDIUM
+        ThinkingLevel.MEDIUM,
+        cooldownState
       );
 
       const repairRaw = (repairResponse.text ?? '').trim();
@@ -1428,9 +1473,7 @@ export async function solveQuestion(
         verificationDetails: finalVerificationDetails,
         verifiedComputedResult: verification.computedResult,
       };
-    },
-    true
-  );
+  });
 }
 
 export function buildSmartNotesPrompt(
@@ -1484,31 +1527,36 @@ export async function generateSmartNotes(
   topic: string,
   language: LanguageCode,
   learningMode: LearningModeId,
-  conversationHistory?: SolveHistoryTurn[]
+  conversationHistory?: SolveHistoryTurn[],
+  userId?: string,
+  runtimeDeps?: StudyRuntimeDeps
 ): Promise<SmartNotesResponse> {
-  const historySig =
-    conversationHistory && conversationHistory.length > 0
-      ? `::hist=${conversationHistory.length}:${conversationHistory[conversationHistory.length - 1]?.text.slice(0, 80) ?? ''}`
-      : '';
-  const dedupeKey = `notes::${topic.trim().toLowerCase()}::${language}::${learningMode}${historySig}`;
-  return runDeduplicated(
-    dedupeKey,
-    async () => {
-      const ai = getClient();
-      const langInstruction = buildLanguageInstruction(language);
-      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-      const contextBlock = formatOptionalConversationContext(conversationHistory);
-      const basePrompt = buildSmartNotesPrompt(topic, learningMode);
-      const prompt = contextBlock ? `${contextBlock}\n\n${basePrompt}` : basePrompt;
-      const systemInstruction = buildSmartNotesSystemInstruction(
-        langInstruction,
-        modeGuidance,
-        learningMode
-      );
+  const dedupeKey = buildStudyOperationKey('notes', userId, [
+    topic.trim(),
+    language,
+    learningMode,
+    (conversationHistory ?? []).map((m) => [m.role, m.text]),
+  ]);
+  const inFlight = runtimeDeps?.inFlight ?? defaultInFlightDeduplicator;
+  const resolveClient = runtimeDeps?.getClient ?? getClient;
+  const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-      const response = await generateContentWithFallback(
-        ai,
-        prompt,
+  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
+    const ai = resolveClient();
+    const langInstruction = buildLanguageInstruction(language);
+    const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+    const contextBlock = formatOptionalConversationContext(conversationHistory);
+    const basePrompt = buildSmartNotesPrompt(topic, learningMode);
+    const prompt = contextBlock ? `${contextBlock}\n\n${basePrompt}` : basePrompt;
+    const systemInstruction = buildSmartNotesSystemInstruction(
+      langInstruction,
+      modeGuidance,
+      learningMode
+    );
+
+    const response = await generateContentWithFallback(
+      ai,
+      prompt,
         {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -1582,7 +1630,8 @@ export async function generateSmartNotes(
             required: ['topicTitle', 'overview', 'sections', 'keyDefinitions', 'quickReviewChecklist'],
           },
         },
-        ThinkingLevel.MEDIUM
+        ThinkingLevel.MEDIUM,
+        cooldownState
       );
 
       const rawText = (response.text ?? '').trim();
@@ -1617,18 +1666,18 @@ export async function generateSmartNotes(
           ? parsed.quickReviewChecklist.map((item) => String(item || '').trim()).filter(Boolean)
           : [],
       };
-    },
-    true
-  );
+  });
 }
 
 export async function generateQuiz(
   topic: string,
   language: LanguageCode,
   learningMode: LearningModeId,
-  conversationHistory?: SolveHistoryTurn[]
+  conversationHistory?: SolveHistoryTurn[],
+  runtimeDeps?: StudyRuntimeDeps
 ): Promise<QuizResponse> {
-  const ai = getClient();
+  const ai = (runtimeDeps?.getClient ?? getClient)();
+  const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
   const langInstruction = buildLanguageInstruction(language);
   const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
   const contextBlock = formatOptionalConversationContext(conversationHistory);
@@ -1909,7 +1958,8 @@ export async function generateQuiz(
           timeoutMs: perAttemptTimeoutMs,
           maxChars: 28_000,
           maxSingleStringLength: 6_000,
-        }
+        },
+        cooldownState
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2032,9 +2082,11 @@ export async function generateQuiz(
 export async function generateChatReply(
   messages: ChatApiMessage[],
   language: LanguageCode,
-  learningMode: LearningModeId
+  learningMode: LearningModeId,
+  runtimeDeps?: StudyRuntimeDeps
 ): Promise<string> {
-  const ai = getClient();
+  const ai = (runtimeDeps?.getClient ?? getClient)();
+  const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
   const langInstruction = buildLanguageInstruction(language, true);
   const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
 
@@ -2076,7 +2128,8 @@ export async function generateChatReply(
         '4. SOLVING RULE: Whenever the student presents a math, numerical, calculus, probability, physics, chemistry, COA, OS scheduling, logical reasoning, or programming problem (via text or an uploaded image), solve it completely in as many steps as needed (never rushing or capping steps). For CPU scheduling, verify Gantt chart, CT, TAT = CT - AT, WT = TAT - BT, and averages carefully. Show every calculation/substitution, explain WHY each step is done and any formula when it first appears, use readable headings/equations/bullets, and finish with: Final Answer, Verification/Check, and Main Concept Learned. Adjust depth to difficulty.',
       ].join(' '),
     },
-    ThinkingLevel.MEDIUM
+    ThinkingLevel.MEDIUM,
+    cooldownState
   );
 
   const replyText = (response.text ?? '').trim();
@@ -2121,26 +2174,51 @@ export interface AdaptiveConceptStatInput {
   correctCount: number;
 }
 
-export async function generateAdaptiveQuestion(params: {
-  topic: string;
-  language: LanguageCode;
-  targetDifficulty: DifficultyLevel;
-  targetConcept?: string;
-  availableConcepts?: ConceptInfo[];
-  conceptStats?: AdaptiveConceptStatInput[];
-  recentQuestions?: string[];
-  sessionHistory?: SessionQuestionHistoryEntry[];
-  sessionStreak?: number;
-  reinforceDifferentAngle?: boolean;
-}): Promise<AdaptiveNextResponse> {
-  const recentKey = (params.recentQuestions || []).slice(-3).join('|');
-  const historyLen = params.sessionHistory?.length ?? 0;
-  const dedupeKey = `adaptive::${params.topic.trim().toLowerCase()}::${params.language}::${params.targetDifficulty}::${params.targetConcept ?? ''}::h=${historyLen}::r=${params.reinforceDifferentAngle ? 1 : 0}::${recentKey}`;
+export async function generateAdaptiveQuestion(
+  params: {
+    topic: string;
+    language: LanguageCode;
+    targetDifficulty: DifficultyLevel;
+    targetConcept?: string;
+    availableConcepts?: ConceptInfo[];
+    conceptStats?: AdaptiveConceptStatInput[];
+    recentQuestions?: string[];
+    sessionHistory?: SessionQuestionHistoryEntry[];
+    sessionStreak?: number;
+    reinforceDifferentAngle?: boolean;
+    userId?: string;
+  },
+  runtimeDeps?: StudyRuntimeDeps
+): Promise<AdaptiveNextResponse> {
+  const dedupeKey = buildStudyOperationKey('adaptive', params.userId, [
+    params.topic.trim(),
+    params.language,
+    params.targetDifficulty,
+    params.targetConcept ?? null,
+    (params.availableConcepts ?? []).map((c) => [c.name, c.description]),
+    (params.conceptStats ?? []).map((s) => [
+      s.conceptName,
+      s.masteryScore,
+      s.difficultyLevel,
+      s.attempts,
+      s.correctCount,
+    ]),
+    params.recentQuestions ?? [],
+    (params.sessionHistory ?? []).map((h) => [
+      h.question,
+      h.conceptName ?? null,
+      h.difficultyLevel ?? null,
+      h.wasCorrect ?? null,
+    ]),
+    params.sessionStreak ?? 0,
+    Boolean(params.reinforceDifferentAngle),
+  ]);
+  const inFlight = runtimeDeps?.inFlight ?? defaultInFlightDeduplicator;
+  const resolveClient = runtimeDeps?.getClient ?? getClient;
+  const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-  return runDeduplicated(
-    dedupeKey,
-    async () => {
-      const ai = getClient();
+  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
+      const ai = resolveClient();
       const langInstruction = buildLanguageInstruction(params.language);
       const diffSpec = DIFFICULTY_SPEC[params.targetDifficulty];
 
@@ -2335,7 +2413,8 @@ export async function generateAdaptiveQuestion(params: {
             responseMimeType: 'application/json',
             responseSchema: adaptiveResponseSchema,
           },
-          ThinkingLevel.MEDIUM
+          ThinkingLevel.MEDIUM,
+          cooldownState
         );
 
         const rawText = (response.text ?? '').trim();
@@ -2443,7 +2522,97 @@ export async function generateAdaptiveQuestion(params: {
         'Could not verify an accurate, non-duplicate adaptive practice question. Please try again.',
         502
       );
-    },
-    false
-  );
+  });
+}
+
+export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}) {
+  const inFlight = createInFlightDeduplicator();
+  const modelCooldownState: ModelCooldownStateMap = {};
+  const runtimeDeps: StudyRuntimeDeps = {
+    getClient: deps.getClient,
+    inFlight,
+    modelCooldownState,
+  };
+
+  return {
+    generateExplanation: (
+      topic: string,
+      language: LanguageCode,
+      learningMode: LearningModeId,
+      conversationHistory?: SolveHistoryTurn[],
+      userId?: string
+    ) =>
+      generateExplanation(
+        topic,
+        language,
+        learningMode,
+        conversationHistory,
+        userId,
+        runtimeDeps
+      ),
+    solveQuestion: (
+      questionText: string,
+      image: { mimeType: 'image/png' | 'image/jpeg'; data: string } | undefined,
+      language: LanguageCode,
+      learningMode: LearningModeId,
+      conversationHistory?: SolveHistoryTurn[],
+      userId?: string
+    ) =>
+      solveQuestion(
+        questionText,
+        image,
+        language,
+        learningMode,
+        conversationHistory,
+        userId,
+        runtimeDeps
+      ),
+    generateSmartNotes: (
+      topic: string,
+      language: LanguageCode,
+      learningMode: LearningModeId,
+      conversationHistory?: SolveHistoryTurn[],
+      userId?: string
+    ) =>
+      generateSmartNotes(
+        topic,
+        language,
+        learningMode,
+        conversationHistory,
+        userId,
+        runtimeDeps
+      ),
+    generateQuiz: (
+      topic: string,
+      language: LanguageCode,
+      learningMode: LearningModeId,
+      conversationHistory?: SolveHistoryTurn[]
+    ) =>
+      generateQuiz(
+        topic,
+        language,
+        learningMode,
+        conversationHistory,
+        runtimeDeps
+      ),
+    generateAdaptiveQuestion: (params: {
+      topic: string;
+      language: LanguageCode;
+      targetDifficulty: DifficultyLevel;
+      targetConcept?: string;
+      availableConcepts?: ConceptInfo[];
+      conceptStats?: AdaptiveConceptStatInput[];
+      recentQuestions?: string[];
+      sessionHistory?: SessionQuestionHistoryEntry[];
+      sessionStreak?: number;
+      reinforceDifferentAngle?: boolean;
+      userId?: string;
+    }) => generateAdaptiveQuestion(params, runtimeDeps),
+    generateChatReply: (
+      messages: ChatApiMessage[],
+      language: LanguageCode,
+      learningMode: LearningModeId
+    ) => generateChatReply(messages, language, learningMode, runtimeDeps),
+    getInFlightCount: () => inFlight.getInFlightCount(),
+  };
 }

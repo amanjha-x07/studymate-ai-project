@@ -3,6 +3,7 @@ import { BookOpen } from 'lucide-react';
 
 interface WelcomeViewProps {
   onSelectPrompt: (prompt: string) => void;
+  onOpenPrivacy?: () => void;
 }
 
 const STARTER_PROMPTS = [
@@ -12,7 +13,10 @@ const STARTER_PROMPTS = [
   'Quiz me on Probability',
 ];
 
-export const WelcomeView: React.FC<WelcomeViewProps> = ({ onSelectPrompt }) => {
+export const WelcomeView: React.FC<WelcomeViewProps> = ({
+  onSelectPrompt,
+  onOpenPrivacy,
+}) => {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col items-center justify-center px-4 py-8 text-center sm:px-6">
       <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-violet-600 text-white shadow-sm">
@@ -39,6 +43,19 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({ onSelectPrompt }) => {
           </button>
         ))}
       </div>
+
+      {onOpenPrivacy && (
+        <footer className="mt-7 flex flex-wrap items-center justify-center gap-x-1 text-xs text-slate-400">
+          <span>Powered by Firebase &amp; Google Gemini ·</span>
+          <button
+            type="button"
+            onClick={onOpenPrivacy}
+            className="inline-flex min-h-[38px] items-center justify-center rounded-lg px-2 py-1.5 font-medium text-slate-500 underline-offset-2 transition-colors hover:bg-slate-100/80 hover:text-blue-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            Privacy &amp; Data Handling Notice
+          </button>
+        </footer>
+      )}
     </div>
   );
 };

@@ -499,9 +499,22 @@ export function loadGuestConceptMastery(): ConceptPerformance[] {
 export function saveGuestConceptMastery(records: ConceptPerformance[]): void {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return;
+    if (records.length === 0) {
+      window.sessionStorage.removeItem(GUEST_MASTERY_STORAGE_KEY);
+      return;
+    }
     window.sessionStorage.setItem(GUEST_MASTERY_STORAGE_KEY, JSON.stringify(records));
   } catch {
     // Ignore storage quota errors in restricted environments
+  }
+}
+
+export function clearGuestConceptMastery(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    window.sessionStorage.removeItem(GUEST_MASTERY_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors in restricted environments
   }
 }
 

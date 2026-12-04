@@ -458,9 +458,11 @@ export const BottomComposer: React.FC<BottomComposerProps> = ({
           </div>
         </div>
 
-        {quotaSummary && quotaSummary.tier === 'guest' && (
-          <p className="mt-1.5 px-2 text-center text-[11px] text-slate-400">
-            Guest free daily left: Explain {quotaSummary.remaining.explain}/{quotaSummary.limits.explain} · Solve {quotaSummary.remaining.solve}/{quotaSummary.limits.solve} · Notes {quotaSummary.remaining.notes}/{quotaSummary.limits.notes} · Quiz {quotaSummary.remaining.quiz}/{quotaSummary.limits.quiz} · Practice {quotaSummary.remaining.practice}/{quotaSummary.limits.practice} · Chat {quotaSummary.remaining.chat}/{quotaSummary.limits.chat}
+        {quotaSummary && (
+          <p className="mt-1.5 px-2 text-center text-[11px] text-slate-400 tabular-nums">
+            {quotaSummary.tier === 'guest'
+              ? `Guest daily questions left: ${quotaSummary.totalRemaining}/${quotaSummary.totalLimit} across all study modes`
+              : `Daily study questions left: ${quotaSummary.totalRemaining}/${quotaSummary.totalLimit} across all modes`}
           </p>
         )}
       </form>

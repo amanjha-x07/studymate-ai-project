@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -12,8 +13,13 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Firestore,
 } from 'firebase/firestore';
 import type { ConceptPerformance, DifficultyLevel } from '../types/study';
+import {
+  AccountDeletionBlockedError,
+  assertAccountWritesAllowed,
+} from './accountDeletionGuard';
 import { clampDifficultyLevel } from './adaptiveEngine';
 import { db, handleFirestoreError, OperationType } from './firebase';
 
@@ -114,14 +120,62 @@ export function subscribeConceptMastery(
   );
 }
 
+export interface SaveConceptPort {
+  conceptExists: (uid: string, conceptKey: string) => Promise<boolean>;
+  createConcept: (
+    uid: string,
+    conceptKey: string,
+    payload: Record<string, unknown>
+  ) => Promise<void>;
+  updateConcept: (
+    uid: string,
+    conceptKey: string,
+    payload: Record<string, unknown>
+  ) => Promise<void>;
+}
+
+function createFirestoreSaveConceptPort(firestoreDb: Firestore = db): SaveConceptPort {
+  return {
+    async conceptExists(uid: string, conceptKey: string): Promise<boolean> {
+      const snap = await getDoc(doc(firestoreDb, 'users', uid, 'conceptMastery', conceptKey));
+      return snap.exists();
+    },
+    async createConcept(
+      uid: string,
+      conceptKey: string,
+      payload: Record<string, unknown>
+    ): Promise<void> {
+      await setDoc(doc(firestoreDb, 'users', uid, 'conceptMastery', conceptKey), {
+        ownerId: uid,
+        conceptKey,
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    },
+    async updateConcept(
+      uid: string,
+      conceptKey: string,
+      payload: Record<string, unknown>
+    ): Promise<void> {
+      await updateDoc(doc(firestoreDb, 'users', uid, 'conceptMastery', conceptKey), {
+        ...payload,
+        updatedAt: serverTimestamp(),
+      });
+    },
+  };
+}
+
 export async function saveConceptPerformance(
   uid: string,
-  record: ConceptPerformance
+  record: ConceptPerformance,
+  port?: SaveConceptPort
 ): Promise<void> {
   const safeUid = assertValidId(uid, 'user');
+  assertAccountWritesAllowed(safeUid);
   const safeConceptKey = assertValidId(record.conceptKey, 'concept');
   const docPath = `users/${safeUid}/conceptMastery/${safeConceptKey}`;
-  const docRef = doc(db, 'users', safeUid, 'conceptMastery', safeConceptKey);
+  const activePort = port ?? createFirestoreSaveConceptPort(db);
 
   const safeAttempts = Math.max(
     0,
@@ -151,59 +205,81 @@ export async function saveConceptPerformance(
     lastAdjustmentReason: record.lastAdjustmentReason
       .trim()
       .slice(0, MASTERY_LIMITS.maxReasonLength),
-    updatedAt: serverTimestamp(),
   };
 
-  let existingSnap;
+  let exists: boolean;
   try {
-    existingSnap = await getDoc(docRef);
+    exists = await activePort.conceptExists(safeUid, safeConceptKey);
   } catch (error) {
+    if (error instanceof AccountDeletionBlockedError) throw error;
     handleFirestoreError(error, OperationType.GET, docPath);
   }
 
-  if (!existingSnap.exists()) {
+  // Re-check after awaited read in case deletion engaged mid-flight or in another tab
+  assertAccountWritesAllowed(safeUid);
+
+  if (!exists) {
     try {
-      await setDoc(docRef, {
-        ownerId: safeUid,
-        conceptKey: safeConceptKey,
-        ...payload,
-        createdAt: serverTimestamp(),
-      });
+      await activePort.createConcept(safeUid, safeConceptKey, payload);
     } catch (error) {
+      if (error instanceof AccountDeletionBlockedError) throw error;
       handleFirestoreError(error, OperationType.CREATE, docPath);
     }
   } else {
     try {
-      await updateDoc(docRef, payload);
+      await activePort.updateConcept(safeUid, safeConceptKey, payload);
     } catch (error) {
+      if (error instanceof AccountDeletionBlockedError) throw error;
       handleFirestoreError(error, OperationType.UPDATE, docPath);
     }
   }
 }
 
+export interface ClearTopicMasteryPort {
+  deleteConceptKeysBatch: (uid: string, conceptKeys: string[]) => Promise<void>;
+}
+
+function createFirestoreClearTopicMasteryPort(
+  firestoreDb: Firestore = db
+): ClearTopicMasteryPort {
+  return {
+    async deleteConceptKeysBatch(uid: string, conceptKeys: string[]): Promise<void> {
+      const batch = writeBatch(firestoreDb);
+      for (const safeKey of conceptKeys) {
+        batch.delete(doc(firestoreDb, 'users', uid, 'conceptMastery', safeKey));
+      }
+      await batch.commit();
+    },
+  };
+}
+
 export async function clearTopicConceptMastery(
   uid: string,
   records: ConceptPerformance[],
-  subjectTopic: string
+  subjectTopic: string,
+  port?: ClearTopicMasteryPort
 ): Promise<void> {
   const safeUid = assertValidId(uid, 'user');
+  assertAccountWritesAllowed(safeUid);
   const normTopic = subjectTopic.trim().toLowerCase();
   const matching = records.filter(
     (r) => r.subjectTopic.trim().toLowerCase() === normTopic
   );
   if (matching.length === 0) return;
 
+  const activePort = port ?? createFirestoreClearTopicMasteryPort(db);
+
   try {
     const chunkSize = 400;
     for (let i = 0; i < matching.length; i += chunkSize) {
-      const batch = writeBatch(db);
-      for (const item of matching.slice(i, i + chunkSize)) {
-        const safeKey = assertValidId(item.conceptKey, 'concept');
-        batch.delete(doc(db, 'users', safeUid, 'conceptMastery', safeKey));
-      }
-      await batch.commit();
+      const safeKeys = matching
+        .slice(i, i + chunkSize)
+        .map((item) => assertValidId(item.conceptKey, 'concept'));
+      assertAccountWritesAllowed(safeUid);
+      await activePort.deleteConceptKeysBatch(safeUid, safeKeys);
     }
   } catch (error) {
+    if (error instanceof AccountDeletionBlockedError) throw error;
     handleFirestoreError(
       error,
       OperationType.DELETE,
@@ -217,11 +293,91 @@ export async function deleteSingleConceptMastery(
   conceptKey: string
 ): Promise<void> {
   const safeUid = assertValidId(uid, 'user');
+  assertAccountWritesAllowed(safeUid);
   const safeKey = assertValidId(conceptKey, 'concept');
   const docPath = `users/${safeUid}/conceptMastery/${safeKey}`;
   try {
     await deleteDoc(doc(db, 'users', safeUid, 'conceptMastery', safeKey));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+const SAFE_MASTERY_DELETE_BATCH_SIZE = 400;
+
+export interface MasteryDeletionPort {
+  listMasteryIdsPage: (uid: string, pageSize: number) => Promise<string[]>;
+  deleteMasteryBatch: (uid: string, conceptKeys: string[]) => Promise<void>;
+}
+
+export interface MasteryDeletionOptions {
+  firestoreDb?: Firestore;
+  batchSize?: number;
+  port?: MasteryDeletionPort;
+}
+
+function normalizeMasteryBatchSize(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return SAFE_MASTERY_DELETE_BATCH_SIZE;
+  }
+  return Math.max(1, Math.min(SAFE_MASTERY_DELETE_BATCH_SIZE, Math.floor(raw)));
+}
+
+export function createFirestoreMasteryDeletionPort(
+  firestoreDb: Firestore = db
+): MasteryDeletionPort {
+  return {
+    async listMasteryIdsPage(uid: string, pageSize: number): Promise<string[]> {
+      const q = query(
+        collection(firestoreDb, 'users', uid, 'conceptMastery'),
+        where('ownerId', '==', uid),
+        limit(pageSize)
+      );
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => d.id);
+    },
+    async deleteMasteryBatch(uid: string, conceptKeys: string[]): Promise<void> {
+      if (conceptKeys.length === 0) return;
+      const safeBatchLimit = normalizeMasteryBatchSize(conceptKeys.length);
+      for (let i = 0; i < conceptKeys.length; i += safeBatchLimit) {
+        const batch = writeBatch(firestoreDb);
+        for (const key of conceptKeys.slice(i, i + safeBatchLimit)) {
+          const safeKey = assertValidId(key, 'concept');
+          batch.delete(doc(firestoreDb, 'users', uid, 'conceptMastery', safeKey));
+        }
+        await batch.commit();
+      }
+    },
+  };
+}
+
+export async function deleteAllConceptMastery(
+  uid: string,
+  options?: MasteryDeletionOptions
+): Promise<{ deletedRecords: number }> {
+  const safeUid = assertValidId(uid, 'user');
+  const collectionPath = `users/${safeUid}/conceptMastery`;
+  const batchSize = normalizeMasteryBatchSize(options?.batchSize);
+  const port =
+    options?.port ?? createFirestoreMasteryDeletionPort(options?.firestoreDb ?? db);
+
+  try {
+    let deletedRecords = 0;
+    while (true) {
+      const keys = await port.listMasteryIdsPage(safeUid, batchSize);
+      if (keys.length === 0) {
+        break;
+      }
+      for (let i = 0; i < keys.length; i += batchSize) {
+        const chunk = keys
+          .slice(i, i + batchSize)
+          .map((key) => assertValidId(key, 'concept'));
+        await port.deleteMasteryBatch(safeUid, chunk);
+        deletedRecords += chunk.length;
+      }
+    }
+    return { deletedRecords };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, collectionPath);
   }
 }
