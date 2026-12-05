@@ -354,8 +354,8 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     typeof providerError?.message === 'string'
       ? providerError.message
           .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
-          .replace(/(Bearer\\s+)[^\\s]+/gi, '$1[REDACTED]')
-          .replace(/([?&]key=)[^&\\s]+/gi, '$1[REDACTED]')
+          .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
+          .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
           .slice(0, 500)
       : undefined;
 
