@@ -345,10 +345,31 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     };
   }
 
+  const providerError = err as {
+    status?: unknown;
+    statusText?: unknown;
+    message?: unknown;
+  };
+  const safeProviderMessage =
+    typeof providerError?.message === 'string'
+      ? providerError.message
+          .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
+          .replace(/(Bearer\\s+)[^\\s]+/gi, '$1[REDACTED]')
+          .replace(/([?&]key=)[^&\\s]+/gi, '$1[REDACTED]')
+          .slice(0, 500)
+      : undefined;
+
   console.error('[StudyMate AI Gemini Error]', {
     category: 'upstream_failure',
     status: 500,
     errorName: err instanceof Error ? err.name : 'UnknownError',
+    providerStatus:
+      typeof providerError?.status === 'number' ? providerError.status : undefined,
+    providerStatusText:
+      typeof providerError?.statusText === 'string'
+        ? providerError.statusText.slice(0, 120)
+        : undefined,
+    providerMessage: safeProviderMessage,
   });
   return {
     status: 500,
