@@ -8,6 +8,7 @@ import {
   AuthRequiredError,
   FRIENDLY_STUDY_ERROR_MESSAGE,
   QuotaLimitError,
+  RequestCancelledError,
   STUDY_PROXY_SAFE_REQUEST_HEADER,
   STUDY_PROXY_SAFE_RESPONSE_HEADER,
   formatUserFacingError,
@@ -15,6 +16,7 @@ import {
   hasAiStudioPreviewScript,
   isAuthRequiredError,
   isQuotaLimitError,
+  isRequestCancelledError,
   isSameOriginStudyApiUrl,
   postApiJson,
   type ApiRequestDeps,
@@ -872,6 +874,65 @@ await runTest('restores 502/503/504 status on valid proxy-safe response and reje
   } finally {
     console.warn = originalWarn;
   }
+});
+
+await runTest('external AbortSignal throws RequestCancelledError distinct from timeout and ConversationStream renders Cancel during isSending', async () => {
+  const abortController = new AbortController();
+  const pending = postApiJson(
+    '/api/study/explain',
+    { topic: 'Paging' },
+    FALLBACK,
+    {
+      ...createDeps((_url, init) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('The user aborted a request.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }),
+      signal: abortController.signal,
+    }
+  );
+
+  setTimeout(() => abortController.abort(), 15);
+  let caught: unknown;
+  try {
+    await pending;
+  } catch (err) {
+    caught = err;
+  }
+  assert.equal(isRequestCancelledError(caught), true);
+  assert.ok(caught instanceof RequestCancelledError);
+  assert.equal(formatUserFacingError(caught, OUTER_FALLBACK), 'The request was cancelled.');
+
+  // Internal AbortError without external signal continues to report timeout message
+  const timeoutErr = new Error('Signal aborted');
+  timeoutErr.name = 'AbortError';
+  assert.equal(
+    formatUserFacingError(timeoutErr, OUTER_FALLBACK),
+    'The request took too long and timed out. Please try again.'
+  );
+
+  const sendingMarkup = renderToStaticMarkup(
+    React.createElement(ConversationStream, {
+      messages: [],
+      languageInfo: SUPPORTED_LANGUAGES[0],
+      learningModeInfo: LEARNING_MODES[0],
+      isSending: true,
+      sendingFeature: 'explain',
+      isLoadingChat: false,
+      error: null,
+      onRetryLast: () => {},
+      onCancelTurn: () => {},
+      onTriggerNotes: () => {},
+      onTriggerQuiz: () => {},
+      onFocusComposer: () => {},
+    })
+  );
+  assert.ok(sendingMarkup.includes('role="status"'));
+  assert.ok(sendingMarkup.includes('>Cancel<'));
 });
 
 console.log(`\nTotal: ${passed + failed}, Passed: ${passed}, Failed: ${failed}`);

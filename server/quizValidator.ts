@@ -172,9 +172,11 @@ export function detectNumericalQuizIntent(
 
   const hasStructuredSpec = Boolean(
     verificationSpec &&
-      (verificationSpec.problemType !== 'general' ||
-        verificationSpec.expressionToEvaluate ||
-        verificationSpec.equationLhs ||
+      (verificationSpec.expressionToEvaluate?.trim() ||
+        verificationSpec.equationLhs?.trim() ||
+        verificationSpec.expectedNumericOrMatrixResult?.trim() ||
+        (Array.isArray(verificationSpec.candidateSolutions) &&
+          verificationSpec.candidateSolutions.length > 0) ||
         verificationSpec.derivativeCheck ||
         verificationSpec.algorithmSpec)
   );

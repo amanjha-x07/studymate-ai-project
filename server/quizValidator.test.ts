@@ -539,6 +539,74 @@ const tests: TestCase[] = [
       assert.equal(multiRootQuad.valid, true, multiRootQuad.errors.join('; '));
     },
   },
+
+  // =========================================================================
+  // 7. Regression Tests: Conceptual verificationSpec Stubs vs Unverified Numericals
+  // =========================================================================
+  {
+    name: 'Accepts conceptual MCQs carrying metadata-only verificationSpec stubs while still blocking unverified numerical MCQs',
+    run: () => {
+      const defStub = validateQuizQuestion({
+        question: 'What defines two mutually exclusive events A and B?',
+        options: [
+          'They cannot occur at the same time',
+          'They always have equal probability',
+          'Their probabilities sum to 2',
+          'They are always independent',
+        ],
+        correctIndex: 0,
+        explanation: 'Mutually exclusive events have no overlapping outcomes, so they cannot happen simultaneously.',
+        verificationSpec: {
+          problemType: 'definition' as unknown as 'general',
+        },
+      });
+      assert.equal(defStub.valid, true, defStub.errors.join('; '));
+      assert.equal(defStub.verificationStatus, 'conceptual');
+
+      const validationStub = validateQuizQuestion({
+        question: 'Which statement explains why 1.05 cannot be a valid probability?',
+        options: [
+          'Probabilities must lie between 0 and 1 inclusive',
+          'Probabilities must always be negative',
+          'Probabilities cannot be written as decimals',
+          'Probabilities must be integers',
+        ],
+        correctIndex: 0,
+        explanation: 'A valid probability value is always bounded in [0, 1].',
+        verificationSpec: {
+          problemType: 'validation' as unknown as 'general',
+          variableName: 'Range check: 1.05 > 1',
+        },
+      });
+      assert.equal(validationStub.valid, true, validationStub.errors.join('; '));
+      assert.equal(validationStub.verificationStatus, 'conceptual');
+
+      const probStubOnRangeConcept = validateQuizQuestion({
+        question: 'Which value CANNOT represent the probability of an event?',
+        options: ['-0.2', '0.0', '0.5', '1.0'],
+        correctIndex: 0,
+        explanation: 'Probability cannot be negative, so -0.2 is invalid.',
+        verificationSpec: {
+          problemType: 'probability',
+        },
+      });
+      assert.equal(probStubOnRangeConcept.valid, true, probStubOnRangeConcept.errors.join('; '));
+      assert.equal(probStubOnRangeConcept.verificationStatus, 'conceptual');
+
+      const stillUnverifiedNumerical = validateQuizQuestion({
+        question: 'A factory produces 120 defective items out of 600. Calculate the probability of picking two defective items without replacement.',
+        options: ['0.039', '0.040', '0.199', '0.200'],
+        correctIndex: 0,
+        explanation: 'Using (120/600)*(119/599) gives approximately 0.0397.',
+        verificationSpec: {
+          problemType: 'probability',
+          expectedNumericOrMatrixResult: '0.0397',
+        },
+      });
+      assert.equal(stillUnverifiedNumerical.valid, false);
+      assert.equal(stillUnverifiedNumerical.isNumerical, true);
+    },
+  },
 ];
 
 let passed = 0;

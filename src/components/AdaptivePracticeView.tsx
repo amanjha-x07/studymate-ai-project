@@ -16,6 +16,7 @@ import {
   Sparkles,
   Target,
   TrendingUp,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -42,6 +43,7 @@ import {
   formatUserFacingError,
   isAuthRequiredError,
   isQuotaLimitError,
+  isRequestCancelledError,
   postApiJson,
 } from '../utils/networkError';
 import { MasteryRadarChart, type RadarAxisItem } from './MasteryRadarChart';
@@ -112,8 +114,19 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
   const lastIncorrectRef = useRef<boolean>(false);
   const consecutiveSameRef = useRef<number>(0);
   const activeFetchTopicRef = useRef<string>('');
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef<number>(0);
   const isFetchingRef = useRef<boolean>(false);
   const wasAuthBlockedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      activeRequestIdRef.current += 1;
+      activeFetchAbortRef.current?.abort();
+      activeFetchAbortRef.current = null;
+      isFetchingRef.current = false;
+    };
+  }, []);
 
   const topicRecords = useMemo(() => {
     const normCurrent = topic.trim().toLowerCase();
@@ -257,9 +270,19 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     }) => {
       const targetTopic = (opts?.overrideTopic ?? topic).trim();
       if (!targetTopic) return;
-      if (isFetchingRef.current && activeFetchTopicRef.current === targetTopic && !opts?.overrideTopic) {
+      if (
+        isFetchingRef.current &&
+        !opts?.overrideTopic &&
+        opts?.overridePinned === undefined
+      ) {
         return;
       }
+
+      activeFetchAbortRef.current?.abort();
+      const abortController = new AbortController();
+      activeFetchAbortRef.current = abortController;
+      activeRequestIdRef.current += 1;
+      const requestId = activeRequestIdRef.current;
 
       const conceptsPool = opts?.overrideConcepts ?? availableConcepts;
       const recordsPool = opts?.overrideRecords ?? masteryRecords;
@@ -320,8 +343,12 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
             sessionStreak: streakPool,
             reinforceDifferentAngle: Boolean(decision.reinforceDifferentAngle),
           },
-          'Failed to load adaptive question'
+          'Failed to load adaptive question',
+          { signal: abortController.signal }
         );
+        if (abortController.signal.aborted || activeRequestIdRef.current !== requestId) {
+          return;
+        }
         if (!payload.question) {
           throw new Error('Failed to load adaptive question. Please try again.');
         }
@@ -368,6 +395,13 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
           return [...prev, nextName];
         });
       } catch (err: unknown) {
+        if (
+          isRequestCancelledError(err) ||
+          abortController.signal.aborted ||
+          activeRequestIdRef.current !== requestId
+        ) {
+          return;
+        }
         if (isQuotaLimitError(err) && err.quota) {
           onQuotaUpdated?.(err.quota);
         }
@@ -379,8 +413,13 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
           )
         );
       } finally {
-        isFetchingRef.current = false;
-        setLoadingQuestion(false);
+        if (activeRequestIdRef.current === requestId) {
+          isFetchingRef.current = false;
+          setLoadingQuestion(false);
+          if (activeFetchAbortRef.current === abortController) {
+            activeFetchAbortRef.current = null;
+          }
+        }
       }
     },
     [
@@ -398,8 +437,24 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     ]
   );
 
+  const handleCancelFetch = useCallback(() => {
+    activeRequestIdRef.current += 1;
+    activeFetchAbortRef.current?.abort();
+    activeFetchAbortRef.current = null;
+    isFetchingRef.current = false;
+    setLoadingQuestion(false);
+    setError('Request cancelled. Click Retry when you are ready for your next question.');
+  }, []);
+
   // Reset and fetch first question whenever the active topic changes
   useEffect(() => {
+    activeRequestIdRef.current += 1;
+    activeFetchAbortRef.current?.abort();
+    activeFetchAbortRef.current = null;
+    isFetchingRef.current = false;
+    setLoadingQuestion(false);
+    setError(null);
+
     const cleaned = topic.trim();
     if (!cleaned) return;
 
@@ -722,6 +777,14 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
               <p className="mt-1 text-sm text-slate-600">
                 Mapping concepts and matching difficulty to your current mastery...
               </p>
+              <button
+                type="button"
+                onClick={handleCancelFetch}
+                className="mt-5 inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Cancel</span>
+              </button>
             </div>
           ) : error ? (
             <div
@@ -747,8 +810,9 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                     )}
                     <button
                       type="button"
+                      disabled={loadingQuestion}
                       onClick={() => void fetchNextQuestion()}
-                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-rose-800"
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-rose-800 disabled:opacity-60"
                     >
                       <RefreshCw className="h-4 w-4" aria-hidden="true" />
                       <span>Retry</span>
@@ -912,24 +976,36 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={loadingQuestion}
-                      onClick={() => void fetchNextQuestion()}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-violet-600 px-5 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-95 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 whitespace-nowrap shrink-0"
-                    >
-                      {loadingQuestion ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                          <span>Generating Next...</span>
-                        </>
-                      ) : (
-                        <>
-                          <span>Next Adaptive Question</span>
-                          <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                        </>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {loadingQuestion && (
+                        <button
+                          type="button"
+                          onClick={handleCancelFetch}
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap shrink-0"
+                        >
+                          <X className="h-4 w-4" aria-hidden="true" />
+                          <span>Cancel</span>
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        disabled={loadingQuestion}
+                        onClick={() => void fetchNextQuestion()}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-violet-600 px-5 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-95 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 whitespace-nowrap shrink-0"
+                      >
+                        {loadingQuestion ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                            <span>Generating Next...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>Next Adaptive Question</span>
+                            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (

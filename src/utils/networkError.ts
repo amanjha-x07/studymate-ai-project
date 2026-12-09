@@ -36,6 +36,17 @@ export function isQuotaLimitError(err: unknown): err is QuotaLimitError {
   return err instanceof QuotaLimitError;
 }
 
+export class RequestCancelledError extends Error {
+  constructor(message = 'The request was cancelled.') {
+    super(message);
+    this.name = 'RequestCancelledError';
+  }
+}
+
+export function isRequestCancelledError(err: unknown): err is RequestCancelledError {
+  return err instanceof RequestCancelledError;
+}
+
 const RAW_NETWORK_ERROR_PATTERNS = [
   'failed to fetch',
   'fetch failed',
@@ -173,6 +184,10 @@ function containsSensitiveOrRawErrorDetail(msg: string): boolean {
 }
 
 export function formatUserFacingError(err: unknown, fallbackMessage: string): string {
+  if (isRequestCancelledError(err)) {
+    return err.message || 'The request was cancelled.';
+  }
+
   if (isNetworkError(err)) {
     return OFFLINE_ERROR_MESSAGE;
   }
@@ -203,6 +218,7 @@ export interface ApiRequestDeps {
   isOffline?: () => boolean;
   document?: Pick<Document, 'querySelectorAll'> | null;
   currentOrigin?: string | null;
+  signal?: AbortSignal;
 }
 
 const MIME_TYPE_REGEX = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
@@ -529,6 +545,11 @@ async function requestApiJson<T>(
   const fetchFn = deps?.fetchImpl ?? fetch;
   const getCurrentUserFn = deps?.getCurrentUser ?? (() => auth.currentUser);
 
+  const externalSignal = deps?.signal;
+  if (externalSignal?.aborted) {
+    throw new RequestCancelledError();
+  }
+
   if (isOfflineFn()) {
     throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
   }
@@ -542,24 +563,44 @@ async function requestApiJson<T>(
   try {
     idToken = await currentUser.getIdToken();
   } catch (err: unknown) {
+    if (externalSignal?.aborted) {
+      throw new RequestCancelledError();
+    }
     if (isNetworkError(err)) {
       throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
     }
     throw new AuthRequiredError('Please refresh or sign in with Google to use StudyMate AI.');
   }
 
+  if (externalSignal?.aborted) {
+    throw new RequestCancelledError();
+  }
+
   const includeProxySafeErrorsHeader =
     isSameOriginStudyApiUrl(url, deps?.currentOrigin) &&
     hasAiStudioPreviewScript(deps?.document);
 
+  let timedOut = false;
+  let externalCancelled = false;
+
   const sendRequest = async (token: string): Promise<Response> => {
+    if (externalSignal?.aborted) {
+      externalCancelled = true;
+      throw new RequestCancelledError();
+    }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId =
       controller !== null
         ? setTimeout(() => {
+            timedOut = true;
             controller.abort();
           }, REQUEST_TIMEOUT_MS)
         : null;
+    const onExternalAbort = () => {
+      externalCancelled = true;
+      controller?.abort();
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
       return await fetchFn(url, {
@@ -574,10 +615,11 @@ async function requestApiJson<T>(
           Authorization: `Bearer ${token}`,
         },
         ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
-        ...(controller ? { signal: controller.signal } : {}),
+        ...(controller ? { signal: controller.signal } : externalSignal ? { signal: externalSignal } : {}),
       });
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   };
 
@@ -585,17 +627,27 @@ async function requestApiJson<T>(
   try {
     response = await sendRequest(idToken);
     if (response.status === 401) {
+      if (externalSignal?.aborted || externalCancelled) {
+        throw new RequestCancelledError();
+      }
       const refreshedToken = await currentUser.getIdToken(true);
       response = await sendRequest(refreshedToken);
     }
   } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (isRequestCancelledError(err) || externalCancelled || externalSignal?.aborted) {
+      throw new RequestCancelledError();
+    }
+    if (timedOut || (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'))) {
       throw new Error('The request took too long and timed out. Please try again.');
     }
     if (isNetworkError(err) || err instanceof TypeError) {
       throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
     }
     throw new Error(formatUserFacingError(err, FRIENDLY_STUDY_ERROR_MESSAGE));
+  }
+
+  if (externalCancelled || externalSignal?.aborted) {
+    throw new RequestCancelledError();
   }
 
   return parseApiJsonResponse<T>(response, fallbackError, isOfflineFn);

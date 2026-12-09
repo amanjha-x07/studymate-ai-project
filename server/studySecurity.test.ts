@@ -1886,6 +1886,102 @@ const tests: TestCase[] = [
       }
     },
   },
+  {
+    name: 'Client HTTP abort propagates abortSignal to handlers and releases reserved quota without consumption',
+    run: async () => {
+      const storeMap = new Map<
+        string,
+        { counts: Record<'explain' | 'solve' | 'notes' | 'quiz' | 'practice' | 'chat', number>; updateTime: string; createdAtTimestamp: string }
+      >();
+      const memStore: DailyQuotaStore = {
+        async getUsage(uid, dateKey) {
+          const doc = storeMap.get(`${uid}_${dateKey}`);
+          return doc ? { ...doc, counts: { ...doc.counts } } : null;
+        },
+        async createUsage(uid, dateKey, counts) {
+          storeMap.set(`${uid}_${dateKey}`, {
+            counts: { ...counts },
+            updateTime: 'ts-1',
+            createdAtTimestamp: 'ts-0',
+          });
+          return 'ok';
+        },
+        async incrementUsage() {
+          return 'ok';
+        },
+      };
+
+      let handlerEntered!: () => void;
+      const enteredPromise = new Promise<void>((r) => {
+        handlerEntered = r;
+      });
+      let observedSignalAborted = false;
+      let passedQuizUid: string | undefined;
+
+      const app = await createApp({
+        isProd: true,
+        quotaStore: memStore,
+        quotaNow: () => new Date('2026-12-03T12:00:00.000Z'),
+        studySecurityMiddleware: createStudyApiSecurityMiddleware({
+          ipMaxRequests: 200,
+          guestIpMaxRequests: 200,
+          guestUserMaxRequests: 200,
+          userMaxRequests: 200,
+          verifyIdToken: async () =>
+            makeDecodedToken({ uid: 'abort-http-user', email_verified: true }),
+        }),
+        studyHandlers: {
+          generateQuiz: async (_topic, _lang, _mode, _history, requestDeps, userId) => {
+            passedQuizUid = userId;
+            handlerEntered();
+            return await new Promise((_resolve, reject) => {
+              requestDeps?.abortSignal?.addEventListener('abort', () => {
+                observedSignalAborted = true;
+                reject(new Error('Handler aborted'));
+              });
+            });
+          },
+        },
+      });
+
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        const controller = new AbortController();
+        const fetchPromise = fetch(`${baseUrl}/api/study/quiz`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer valid',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ topic: 'Memory Paging', language: 'en', learningMode: 'new' }),
+          signal: controller.signal,
+        });
+
+        await enteredPromise;
+        controller.abort();
+
+        await assert.rejects(() => fetchPromise, (err: unknown) => err instanceof Error);
+        await new Promise((r) => setTimeout(r, 40));
+
+        assert.equal(passedQuizUid, 'abort-http-user');
+        assert.equal(observedSignalAborted, true);
+
+        const quotaRes = await fetch(`${baseUrl}/api/study/quota`, {
+          headers: { Authorization: 'Bearer valid' },
+        });
+        assert.equal(quotaRes.status, 200);
+        const quotaData = (await quotaRes.json()) as { totalUsed: number };
+        assert.equal(quotaData.totalUsed, 0, 'Aborted request must not consume daily quota');
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        );
+      }
+    },
+  },
 ];
 
 let failed = 0;

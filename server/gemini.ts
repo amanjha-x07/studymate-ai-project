@@ -81,6 +81,157 @@ function getClient(): GoogleGenAI {
   });
 }
 
+function extractGeminiErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  if (typeof err === 'string') {
+    return err;
+  }
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string') {
+      return msg;
+    }
+  }
+  return String(err ?? '');
+}
+
+function extractGeminiStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') {
+    return undefined;
+  }
+  const record = err as { status?: unknown; statusCode?: unknown; code?: unknown };
+  for (const candidate of [record.status, record.statusCode, record.code]) {
+    if (typeof candidate === 'number' && Number.isInteger(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function isUnavailableGeminiError(err: unknown): boolean {
+  const statusCode = extractGeminiStatusCode(err);
+  if (statusCode === 503) {
+    return true;
+  }
+  const raw = extractGeminiErrorMessage(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes('UNAVAILABLE') ||
+    raw.includes('503') ||
+    lower.includes('high demand') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('service unavailable') ||
+    lower.includes('model is overloaded') ||
+    lower.includes('currently overloaded')
+  );
+}
+
+class TransientAttemptTimeoutError extends Error {
+  constructor(message = 'The AI request timed out.') {
+    super(message);
+    this.name = 'TransientAttemptTimeoutError';
+  }
+}
+
+export class ClientRequestAbortedError extends Error {
+  statusCode = 499;
+
+  constructor(message = 'The request was cancelled.') {
+    super(message);
+    this.name = 'ClientRequestAbortedError';
+  }
+}
+
+export function isClientRequestAbortedError(err: unknown): boolean {
+  return err instanceof ClientRequestAbortedError;
+}
+
+const DEFAULT_TOTAL_REQUEST_BUDGET_MS = 62_000;
+const DEFAULT_PER_ATTEMPT_TIMEOUT_MS = 22_000;
+
+async function runWithAbortTimeout<T>(
+  timeoutMs: number,
+  operation: (abortSignal: AbortSignal) => Promise<T>,
+  timeoutMessage = 'The AI request timed out.',
+  externalSignal?: AbortSignal
+): Promise<T> {
+  if (externalSignal?.aborted) {
+    throw new ClientRequestAbortedError();
+  }
+
+  const controller = new AbortController();
+  const onExternalAbort = () => {
+    controller.abort(new ClientRequestAbortedError());
+  };
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const boundedMs = Math.max(1_000, timeoutMs);
+  const opPromise = Promise.resolve().then(() => operation(controller.signal));
+  void opPromise.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbortRace: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      opPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const err = new TransientAttemptTimeoutError(timeoutMessage);
+          controller.abort(err);
+          reject(err);
+        }, boundedMs);
+
+        if (externalSignal) {
+          onAbortRace = () => {
+            reject(new ClientRequestAbortedError());
+          };
+          externalSignal.addEventListener('abort', onAbortRace, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+      if (onAbortRace) {
+        externalSignal.removeEventListener('abort', onAbortRace);
+      }
+    }
+  }
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  if (isClientRequestAbortedError(err)) {
+    return false;
+  }
+  if (err instanceof TransientAttemptTimeoutError) {
+    return true;
+  }
+  if (isUnavailableGeminiError(err)) {
+    return true;
+  }
+  const statusCode = extractGeminiStatusCode(err);
+  if (statusCode === 500 || statusCode === 502 || statusCode === 504) {
+    return true;
+  }
+  const raw = extractGeminiErrorMessage(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes('500') ||
+    raw.includes('502') ||
+    raw.includes('504') ||
+    raw.includes('ETIMEDOUT') ||
+    raw.includes('ECONNRESET') ||
+    raw.includes('EAI_AGAIN') ||
+    raw.includes('ENOTFOUND') ||
+    lower.includes('fetch failed') ||
+    lower.includes('try again later') ||
+    /timed out|timeout|deadline exceeded/i.test(raw)
+  );
+}
+
 interface RateLimitDetails {
   isRateLimit: boolean;
   isDailyOrDisabledQuota: boolean;
@@ -88,9 +239,10 @@ interface RateLimitDetails {
 }
 
 function parseRateLimitDetails(err: unknown): RateLimitDetails {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = extractGeminiErrorMessage(err);
+  const statusCode = extractGeminiStatusCode(err);
   const isRateLimit =
-    raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429');
+    statusCode === 429 || raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429');
 
   if (!isRateLimit) {
     return {
@@ -127,20 +279,53 @@ function parseRateLimitDetails(err: unknown): RateLimitDetails {
   };
 }
 
+async function sleepWithAbort(ms: number, abortSignal?: AbortSignal): Promise<void> {
+  if (abortSignal?.aborted) {
+    throw new ClientRequestAbortedError();
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (abortSignal && onAbort) {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ClientRequestAbortedError());
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function withRetry<T>(
   operation: () => Promise<T>,
-  options: { maxTransientRetries?: number; maxRateLimitRetries?: number } = {}
+  options: {
+    maxTransientRetries?: number;
+    maxRateLimitRetries?: number;
+    baseDelayMs?: number;
+    deadlineMs?: number;
+    minRemainingAfterSleepMs?: number;
+    abortSignal?: AbortSignal;
+  } = {}
 ): Promise<T> {
   const maxTransientRetries = options.maxTransientRetries ?? 2;
   const maxRateLimitRetries = options.maxRateLimitRetries ?? 1;
+  const baseDelayMs = options.baseDelayMs ?? 600;
+  const minRemainingAfterSleepMs = options.minRemainingAfterSleepMs ?? 4_000;
   let transientAttempts = 0;
   let rateLimitAttempts = 0;
 
   while (true) {
+    if (options.abortSignal?.aborted) {
+      throw new ClientRequestAbortedError();
+    }
     try {
       return await operation();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
+      if (options.abortSignal?.aborted || isClientRequestAbortedError(err)) {
+        throw new ClientRequestAbortedError();
+      }
       const rateInfo = parseRateLimitDetails(err);
 
       if (rateInfo.isRateLimit) {
@@ -155,29 +340,38 @@ async function withRetry<T>(
           throw err;
         }
 
-        const waitMs = rateInfo.retryDelayMs!;
-        rateLimitAttempts += 1;
         const jitter = Math.floor(Math.random() * 250);
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(waitMs + 250 + jitter, 3_000))
-        );
+        const sleepMs = Math.min(rateInfo.retryDelayMs! + 250 + jitter, 3_000);
+        if (
+          options.deadlineMs !== undefined &&
+          Date.now() + sleepMs + minRemainingAfterSleepMs > options.deadlineMs
+        ) {
+          throw err;
+        }
+
+        rateLimitAttempts += 1;
+        await sleepWithAbort(sleepMs, options.abortSignal);
         continue;
       }
 
-      const isTransient =
-        message.includes('503') ||
-        message.includes('500') ||
-        message.includes('UNAVAILABLE') ||
-        message.includes('ETIMEDOUT') ||
-        message.includes('ECONNRESET');
-
-      if (!isTransient || transientAttempts >= maxTransientRetries) {
+      if (!isTransientGeminiError(err) || transientAttempts >= maxTransientRetries) {
         throw err;
       }
 
-      const delayMs = 600 * Math.pow(2, transientAttempts);
+      const jitter = Math.floor(Math.random() * 250);
+      const delayMs = Math.min(
+        baseDelayMs * Math.pow(2, transientAttempts) + jitter,
+        5_000
+      );
+      if (
+        options.deadlineMs !== undefined &&
+        Date.now() + delayMs + minRemainingAfterSleepMs > options.deadlineMs
+      ) {
+        throw err;
+      }
+
       transientAttempts += 1;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await sleepWithAbort(delayMs, options.abortSignal);
     }
   }
 }
@@ -197,7 +391,7 @@ export function normalizeCacheScopeUid(userId?: string): string | null {
 }
 
 export function buildStudyOperationKey(
-  feature: 'explain' | 'solve' | 'notes' | 'adaptive',
+  feature: 'explain' | 'solve' | 'notes' | 'quiz' | 'adaptive' | 'chat',
   userId: string | undefined,
   canonicalPayload: unknown
 ): string | null {
@@ -211,38 +405,112 @@ export function buildStudyOperationKey(
 }
 
 export interface InFlightDeduplicator {
-  runUserScopedInFlight<T>(key: string | null, operation: () => Promise<T>): Promise<T>;
+  runUserScopedInFlight<T>(
+    key: string | null,
+    operation: (signal?: AbortSignal) => Promise<T>,
+    callerSignal?: AbortSignal
+  ): Promise<T>;
   getInFlightCount(): number;
 }
 
 export function createInFlightDeduplicator(): InFlightDeduplicator {
-  const inFlightOperations = new Map<string, Promise<unknown>>();
+  const inFlightOperations = new Map<
+    string,
+    {
+      promise: Promise<unknown>;
+      waiters: number;
+      controller: AbortController;
+    }
+  >();
 
   return {
     async runUserScopedInFlight<T>(
       key: string | null,
-      operation: () => Promise<T>
+      operation: (signal?: AbortSignal) => Promise<T>,
+      callerSignal?: AbortSignal
     ): Promise<T> {
+      if (callerSignal?.aborted) {
+        throw new ClientRequestAbortedError();
+      }
+
       // Fail closed: if no valid UID-scoped key exists, never share in-flight promises.
       if (!key) {
-        return operation();
+        return operation(callerSignal);
       }
 
-      const existing = inFlightOperations.get(key);
-      if (existing) {
-        return existing as Promise<T>;
+      let entry = inFlightOperations.get(key);
+      if (!entry) {
+        const controller = new AbortController();
+        const createdEntry = {
+          promise: null as unknown as Promise<unknown>,
+          waiters: 0,
+          controller,
+        };
+        createdEntry.promise = (async () => {
+          try {
+            return await operation(controller.signal);
+          } finally {
+            if (inFlightOperations.get(key) === createdEntry) {
+              inFlightOperations.delete(key);
+            }
+          }
+        })();
+        void createdEntry.promise.catch(() => {});
+        entry = createdEntry;
+        inFlightOperations.set(key, entry);
       }
 
-      const promise = (async () => {
-        try {
-          return await operation();
-        } finally {
-          inFlightOperations.delete(key);
+      entry.waiters += 1;
+      let released = false;
+      const releaseWaiter = () => {
+        if (released) return;
+        released = true;
+        entry!.waiters = Math.max(0, entry!.waiters - 1);
+        if (entry!.waiters === 0) {
+          if (inFlightOperations.get(key) === entry) {
+            inFlightOperations.delete(key);
+          }
+          entry!.controller.abort(new ClientRequestAbortedError());
         }
-      })();
+      };
 
-      inFlightOperations.set(key, promise);
-      return promise;
+      if (!callerSignal) {
+        try {
+          return await (entry.promise as Promise<T>);
+        } finally {
+          if (!released) {
+            released = true;
+            entry.waiters = Math.max(0, entry.waiters - 1);
+          }
+        }
+      }
+
+      return await new Promise<T>((resolve, reject) => {
+        const onCallerAbort = () => {
+          releaseWaiter();
+          reject(new ClientRequestAbortedError());
+        };
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+
+        (entry!.promise as Promise<T>).then(
+          (val) => {
+            callerSignal.removeEventListener('abort', onCallerAbort);
+            if (!released) {
+              released = true;
+              entry!.waiters = Math.max(0, entry!.waiters - 1);
+            }
+            resolve(val);
+          },
+          (err) => {
+            callerSignal.removeEventListener('abort', onCallerAbort);
+            if (!released) {
+              released = true;
+              entry!.waiters = Math.max(0, entry!.waiters - 1);
+            }
+            reject(err);
+          }
+        );
+      });
     },
     getInFlightCount(): number {
       return inFlightOperations.size;
@@ -261,9 +529,23 @@ export interface StudyRuntimeDeps {
   getClient?: () => GoogleGenAI;
   inFlight?: InFlightDeduplicator;
   modelCooldownState?: ModelCooldownStateMap;
+  abortSignal?: AbortSignal;
+  requestBudget?: {
+    perAttemptTimeoutMs?: number;
+    totalDeadlineMs?: number;
+    totalBudgetMs?: number;
+    quizStreamTimeoutMs?: number;
+    quizAttemptTimeoutMs?: number;
+  };
 }
 
 export function formatGeminiError(err: unknown): { status: number; message: string } {
+  if (isClientRequestAbortedError(err)) {
+    return {
+      status: 499,
+      message: 'The request was cancelled.',
+    };
+  }
   if (err instanceof UserSafeStudyError) {
     return {
       status: err.statusCode,
@@ -271,9 +553,11 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     };
   }
 
-  const rawMessage = err instanceof Error ? err.message : '';
+  const rawMessage = extractGeminiErrorMessage(err);
+  const statusCode = extractGeminiStatusCode(err);
 
   if (
+    statusCode === 403 ||
     rawMessage.includes('API_KEY_INVALID') ||
     rawMessage.includes('PERMISSION_DENIED') ||
     rawMessage.includes('403')
@@ -285,8 +569,8 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     };
   }
 
-  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
-    const rateInfo = parseRateLimitDetails(err);
+  const rateInfo = parseRateLimitDetails(err);
+  if (rateInfo.isRateLimit) {
     console.error('[StudyMate AI Gemini Error]', {
       category: 'rate_limit',
       status: 429,
@@ -305,7 +589,7 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     };
   }
 
-  if (rawMessage.includes('NOT_FOUND') || rawMessage.includes('404')) {
+  if (statusCode === 404 || rawMessage.includes('NOT_FOUND') || rawMessage.includes('404')) {
     console.error('[StudyMate AI Gemini Error]', { category: 'model_not_found', status: 502 });
     return {
       status: 502,
@@ -313,11 +597,7 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     };
   }
 
-  if (
-    rawMessage.includes('UNAVAILABLE') ||
-    rawMessage.includes('503') ||
-    rawMessage.toLowerCase().includes('high demand')
-  ) {
+  if (isUnavailableGeminiError(err)) {
     console.error('[StudyMate AI Gemini Error]', { category: 'unavailable', status: 503 });
     return {
       status: 503,
@@ -452,21 +732,19 @@ function recordModelCooldown(
     return;
   }
 
-  const msg = err instanceof Error ? err.message : String(err);
-  if (
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('503') ||
-    msg.includes('500') ||
-    msg.includes('ETIMEDOUT') ||
-    msg.includes('ECONNRESET') ||
-    msg.toLowerCase().includes('high demand')
-  ) {
+  // Only cool down PRIMARY_MODEL on transient 503/network errors so requests route
+  // straight to FALLBACK_MODEL briefly without locking out FALLBACK_MODEL itself.
+  if (model === PRIMARY_MODEL && isTransientGeminiError(err)) {
     cooldownState[model] = {
       until: Date.now() + 15_000,
       isRateLimit: false,
       isDailyQuota: false,
     };
   }
+}
+
+function isRetryableModelFallback(err: unknown): boolean {
+  return parseRateLimitDetails(err).isRateLimit || isTransientGeminiError(err);
 }
 
 async function generateContentWithFallback(
@@ -478,30 +756,40 @@ async function generateContentWithFallback(
     responseSchema?: Record<string, unknown>;
   },
   thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
-  cooldownState: ModelCooldownStateMap = defaultModelCooldownState
+  cooldownState: ModelCooldownStateMap = defaultModelCooldownState,
+  budget?: {
+    perAttemptTimeoutMs?: number;
+    totalDeadlineMs?: number;
+    totalBudgetMs?: number;
+    abortSignal?: AbortSignal;
+  }
 ) {
-  const isRetryableModelFallback = (err: unknown): boolean => {
-    const msg = err instanceof Error ? err.message : String(err);
-    return (
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.includes('429') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.includes('503') ||
-      msg.includes('500') ||
-      msg.includes('ETIMEDOUT') ||
-      msg.includes('ECONNRESET') ||
-      msg.toLowerCase().includes('high demand')
-    );
-  };
-
+  if (budget?.abortSignal?.aborted) {
+    throw new ClientRequestAbortedError();
+  }
   const now = Date.now();
+  const totalDeadlineMs =
+    budget?.totalDeadlineMs ?? now + (budget?.totalBudgetMs ?? DEFAULT_TOTAL_REQUEST_BUDGET_MS);
+  const perAttemptTimeoutMs = budget?.perAttemptTimeoutMs ?? DEFAULT_PER_ATTEMPT_TIMEOUT_MS;
+  const externalSignal = budget?.abortSignal;
   const primaryCooldown = cooldownState[PRIMARY_MODEL];
   const fallbackCooldown = cooldownState[FALLBACK_MODEL];
   const primaryInCooldown = (primaryCooldown?.until ?? 0) > now;
   const fallbackInCooldown = (fallbackCooldown?.until ?? 0) > now;
 
-  // If both models are in cooldown, fail fast without sending doomed API requests
-  if (primaryInCooldown && fallbackInCooldown) {
+  // Fail fast ONLY when both models have active rate-limit/quota cooldowns
+  if (
+    primaryInCooldown &&
+    fallbackInCooldown &&
+    primaryCooldown.isRateLimit &&
+    fallbackCooldown.isRateLimit
+  ) {
+    if (primaryCooldown.isDailyQuota && fallbackCooldown.isDailyQuota) {
+      throw new UserSafeStudyError(
+        'Free-tier AI daily request quota has been reached. Please try again later.',
+        429
+      );
+    }
     const targetExpiryMs =
       primaryCooldown.isDailyQuota !== fallbackCooldown.isDailyQuota
         ? primaryCooldown.isDailyQuota
@@ -509,26 +797,53 @@ async function generateContentWithFallback(
           : primaryCooldown.until
         : Math.max(primaryCooldown.until, fallbackCooldown.until);
     const waitSec = Math.max(1, Math.ceil((targetExpiryMs - now) / 1000));
-    const isRateLimit = primaryCooldown.isRateLimit && fallbackCooldown.isRateLimit;
 
     throw new UserSafeStudyError(
-      isRateLimit
-        ? `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`
-        : 'The AI service is temporarily busy. Please try again in a few seconds.',
-      isRateLimit ? 429 : 503
+      `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`,
+      429
     );
   }
 
-  // If primary is cooled down and fallback is available, route directly to fallback first
+  const runAttemptWithTimeout = (
+    model: string,
+    modelConfig: Record<string, unknown>
+  ) => {
+    if (externalSignal?.aborted) {
+      throw new ClientRequestAbortedError();
+    }
+    const remainingMs = totalDeadlineMs - Date.now();
+    if (remainingMs <= 1_000) {
+      throw new TransientAttemptTimeoutError('The AI request took too long. Please try again.');
+    }
+    const attemptTimeoutMs = Math.min(perAttemptTimeoutMs, remainingMs);
+    return runWithAbortTimeout(
+      attemptTimeoutMs,
+      (abortSignal) =>
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            ...modelConfig,
+            abortSignal,
+          },
+        }),
+      'The AI request timed out.',
+      externalSignal
+    );
+  };
+
+  // If primary is cooled down and fallback is available, route directly to fallback with bounded transient retries
   if (primaryInCooldown && !fallbackInCooldown) {
     return await withRetry(
-      () =>
-        ai.models.generateContent({
-          model: FALLBACK_MODEL,
-          contents,
-          config,
-        }),
-      { maxTransientRetries: 1, maxRateLimitRetries: 1 }
+      () => runAttemptWithTimeout(FALLBACK_MODEL, config),
+      {
+        maxTransientRetries: 3,
+        maxRateLimitRetries: 1,
+        baseDelayMs: 700,
+        deadlineMs: totalDeadlineMs,
+        minRemainingAfterSleepMs: 5_000,
+        abortSignal: externalSignal,
+      }
     ).catch((err) => {
       recordModelCooldown(FALLBACK_MODEL, err, cooldownState);
       throw err;
@@ -536,20 +851,28 @@ async function generateContentWithFallback(
   }
 
   try {
-    // Fail over immediately on primary transient/rate-limit errors without retrying primary
+    // Fail over immediately when fallback is available; otherwise retry primary directly
     return await withRetry(
       () =>
-        ai.models.generateContent({
-          model: PRIMARY_MODEL,
-          contents,
-          config: {
-            ...config,
-            thinkingConfig: { thinkingLevel },
-          },
+        runAttemptWithTimeout(PRIMARY_MODEL, {
+          ...config,
+          thinkingConfig: { thinkingLevel },
         }),
-      { maxTransientRetries: 0, maxRateLimitRetries: 0 }
+      fallbackInCooldown
+        ? {
+            maxTransientRetries: 2,
+            maxRateLimitRetries: 1,
+            baseDelayMs: 700,
+            deadlineMs: totalDeadlineMs,
+            minRemainingAfterSleepMs: 5_000,
+            abortSignal: externalSignal,
+          }
+        : { maxTransientRetries: 0, maxRateLimitRetries: 0, abortSignal: externalSignal }
     );
   } catch (err: unknown) {
+    if (isClientRequestAbortedError(err) || externalSignal?.aborted) {
+      throw new ClientRequestAbortedError();
+    }
     if (!isRetryableModelFallback(err)) {
       throw err;
     }
@@ -561,13 +884,15 @@ async function generateContentWithFallback(
 
     try {
       return await withRetry(
-        () =>
-          ai.models.generateContent({
-            model: FALLBACK_MODEL,
-            contents,
-            config,
-          }),
-        { maxTransientRetries: 1, maxRateLimitRetries: 1 }
+        () => runAttemptWithTimeout(FALLBACK_MODEL, config),
+        {
+          maxTransientRetries: 3,
+          maxRateLimitRetries: 1,
+          baseDelayMs: 700,
+          deadlineMs: totalDeadlineMs,
+          minRemainingAfterSleepMs: 5_000,
+          abortSignal: externalSignal,
+        }
       );
     } catch (fallbackErr: unknown) {
       recordModelCooldown(FALLBACK_MODEL, fallbackErr, cooldownState);
@@ -584,19 +909,42 @@ interface StreamedContentResult {
 
 async function collectBoundedStreamResponse(
   streamPromise: Promise<AsyncIterable<{ text?: string; candidates?: Array<{ finishReason?: unknown }> }>>,
-  options: { timeoutMs: number; maxChars: number; maxSingleStringLength: number }
+  options: {
+    timeoutMs: number;
+    maxChars: number;
+    maxSingleStringLength: number;
+    abortController?: AbortController;
+  }
 ): Promise<StreamedContentResult> {
+  const signal = options.abortController?.signal;
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new ClientRequestAbortedError();
+  }
+
   const deadline = Date.now() + options.timeoutMs;
   void streamPromise.catch(() => {});
 
   let initTimer: ReturnType<typeof setTimeout> | undefined;
+  let onInitAbort: (() => void) | undefined;
   const stream = await Promise.race([
     streamPromise,
     new Promise<never>((_resolve, reject) => {
-      initTimer = setTimeout(() => reject(new Error('Quiz generation timed out.')), options.timeoutMs);
+      initTimer = setTimeout(() => {
+        const timeoutErr = new TransientAttemptTimeoutError('Quiz generation timed out.');
+        options.abortController?.abort(timeoutErr);
+        reject(timeoutErr);
+      }, options.timeoutMs);
+
+      if (signal) {
+        onInitAbort = () => {
+          reject(signal.reason instanceof Error ? signal.reason : new ClientRequestAbortedError());
+        };
+        signal.addEventListener('abort', onInitAbort, { once: true });
+      }
     }),
   ]).finally(() => {
     if (initTimer !== undefined) clearTimeout(initTimer);
+    if (signal && onInitAbort) signal.removeEventListener('abort', onInitAbort);
   });
 
   let buffer = '';
@@ -606,23 +954,40 @@ async function collectBoundedStreamResponse(
   const iterator = stream[Symbol.asyncIterator]();
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new ClientRequestAbortedError();
+      }
+
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
         truncated = true;
+        options.abortController?.abort();
         break;
       }
 
       let chunkTimer: ReturnType<typeof setTimeout> | undefined;
+      let onChunkAbort: (() => void) | undefined;
       const nextResult = await Promise.race([
         iterator.next(),
         new Promise<never>((_resolve, reject) => {
-          chunkTimer = setTimeout(
-            () => reject(new Error('Quiz stream chunk timed out.')),
-            remainingMs
-          );
+          chunkTimer = setTimeout(() => {
+            const timeoutErr = new TransientAttemptTimeoutError('Quiz stream chunk timed out.');
+            options.abortController?.abort(timeoutErr);
+            reject(timeoutErr);
+          }, remainingMs);
+
+          if (signal) {
+            onChunkAbort = () => {
+              reject(
+                signal.reason instanceof Error ? signal.reason : new ClientRequestAbortedError()
+              );
+            };
+            signal.addEventListener('abort', onChunkAbort, { once: true });
+          }
         }),
       ]).finally(() => {
         if (chunkTimer !== undefined) clearTimeout(chunkTimer);
+        if (signal && onChunkAbort) signal.removeEventListener('abort', onChunkAbort);
       });
 
       if (nextResult.done) break;
@@ -644,6 +1009,7 @@ async function collectBoundedStreamResponse(
         hasRunawayJsonString(buffer, options.maxSingleStringLength)
       ) {
         truncated = true;
+        options.abortController?.abort();
         break;
       }
     }
@@ -669,30 +1035,41 @@ async function generateQuizStreamWithFallback(
     responseSchema?: Record<string, unknown>;
   },
   thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
-  streamLimits = { timeoutMs: 30_000, maxChars: 28_000, maxSingleStringLength: 6_000 },
-  cooldownState: ModelCooldownStateMap = defaultModelCooldownState
+  streamLimits: {
+    timeoutMs: number;
+    perAttemptTimeoutMs?: number;
+    maxChars: number;
+    maxSingleStringLength: number;
+  } = { timeoutMs: 30_000, maxChars: 28_000, maxSingleStringLength: 6_000 },
+  cooldownState: ModelCooldownStateMap = defaultModelCooldownState,
+  externalSignal?: AbortSignal
 ): Promise<StreamedContentResult> {
-  const isRetryableModelFallback = (err: unknown): boolean => {
-    const msg = err instanceof Error ? err.message : String(err);
-    return (
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.includes('429') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.includes('503') ||
-      msg.includes('500') ||
-      msg.includes('ETIMEDOUT') ||
-      msg.includes('ECONNRESET') ||
-      msg.toLowerCase().includes('high demand')
-    );
-  };
-
+  if (externalSignal?.aborted) {
+    throw new ClientRequestAbortedError();
+  }
   const now = Date.now();
+  const deadlineMs = now + streamLimits.timeoutMs;
+  const perAttemptStreamTimeoutMs = Math.min(
+    streamLimits.perAttemptTimeoutMs ?? 22_000,
+    streamLimits.timeoutMs
+  );
   const primaryCooldown = cooldownState[PRIMARY_MODEL];
   const fallbackCooldown = cooldownState[FALLBACK_MODEL];
   const primaryInCooldown = (primaryCooldown?.until ?? 0) > now;
   const fallbackInCooldown = (fallbackCooldown?.until ?? 0) > now;
 
-  if (primaryInCooldown && fallbackInCooldown) {
+  if (
+    primaryInCooldown &&
+    fallbackInCooldown &&
+    primaryCooldown.isRateLimit &&
+    fallbackCooldown.isRateLimit
+  ) {
+    if (primaryCooldown.isDailyQuota && fallbackCooldown.isDailyQuota) {
+      throw new UserSafeStudyError(
+        'Free-tier AI daily request quota has been reached. Please try again later.',
+        429
+      );
+    }
     const targetExpiryMs =
       primaryCooldown.isDailyQuota !== fallbackCooldown.isDailyQuota
         ? primaryCooldown.isDailyQuota
@@ -700,26 +1077,72 @@ async function generateQuizStreamWithFallback(
           : primaryCooldown.until
         : Math.max(primaryCooldown.until, fallbackCooldown.until);
     const waitSec = Math.max(1, Math.ceil((targetExpiryMs - now) / 1000));
-    const isRateLimit = primaryCooldown.isRateLimit && fallbackCooldown.isRateLimit;
 
     throw new UserSafeStudyError(
-      isRateLimit
-        ? `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`
-        : 'The AI service is temporarily busy. Please try again in a few seconds.',
-      isRateLimit ? 429 : 503
+      `AI rate limit reached (free tier requests per minute). Please wait about ${waitSec} seconds and try again.`,
+      429
     );
   }
 
+  const runStreamAttempt = async (
+    model: string,
+    modelConfig: Record<string, unknown>
+  ) => {
+    if (externalSignal?.aborted) {
+      throw new ClientRequestAbortedError();
+    }
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 1_000) {
+      throw new TransientAttemptTimeoutError('Quiz generation timed out.');
+    }
+    const abortController = new AbortController();
+    const onExternalAbort = () => {
+      abortController.abort(new ClientRequestAbortedError());
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    try {
+      const result = await collectBoundedStreamResponse(
+        ai.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            ...modelConfig,
+            abortSignal: abortController.signal,
+          },
+        }),
+        {
+          ...streamLimits,
+          timeoutMs: Math.min(perAttemptStreamTimeoutMs, remainingMs),
+          abortController,
+        }
+      );
+      if (externalSignal?.aborted) {
+        throw new ClientRequestAbortedError();
+      }
+      return result;
+    } catch (err) {
+      if (externalSignal?.aborted) {
+        throw new ClientRequestAbortedError();
+      }
+      throw err;
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  const runFallbackStream = () =>
+    withRetry(() => runStreamAttempt(FALLBACK_MODEL, config), {
+      maxTransientRetries: 2,
+      maxRateLimitRetries: 1,
+      baseDelayMs: 600,
+      deadlineMs,
+      minRemainingAfterSleepMs: 5_000,
+      abortSignal: externalSignal,
+    });
+
   if (primaryInCooldown && !fallbackInCooldown) {
     try {
-      return await collectBoundedStreamResponse(
-        ai.models.generateContentStream({
-          model: FALLBACK_MODEL,
-          contents,
-          config,
-        }),
-        streamLimits
-      );
+      return await runFallbackStream();
     } catch (err) {
       recordModelCooldown(FALLBACK_MODEL, err, cooldownState);
       throw err;
@@ -727,18 +1150,27 @@ async function generateQuizStreamWithFallback(
   }
 
   try {
-    return await collectBoundedStreamResponse(
-      ai.models.generateContentStream({
-        model: PRIMARY_MODEL,
-        contents,
-        config: {
+    return await withRetry(
+      () =>
+        runStreamAttempt(PRIMARY_MODEL, {
           ...config,
           thinkingConfig: { thinkingLevel },
-        },
-      }),
-      streamLimits
+        }),
+      fallbackInCooldown
+        ? {
+            maxTransientRetries: 2,
+            maxRateLimitRetries: 1,
+            baseDelayMs: 600,
+            deadlineMs,
+            minRemainingAfterSleepMs: 5_000,
+            abortSignal: externalSignal,
+          }
+        : { maxTransientRetries: 0, maxRateLimitRetries: 0, abortSignal: externalSignal }
     );
   } catch (err: unknown) {
+    if (isClientRequestAbortedError(err) || externalSignal?.aborted) {
+      throw new ClientRequestAbortedError();
+    }
     if (!isRetryableModelFallback(err)) {
       throw err;
     }
@@ -749,14 +1181,7 @@ async function generateQuizStreamWithFallback(
     }
 
     try {
-      return await collectBoundedStreamResponse(
-        ai.models.generateContentStream({
-          model: FALLBACK_MODEL,
-          contents,
-          config,
-        }),
-        streamLimits
-      );
+      return await runFallbackStream();
     } catch (fallbackErr: unknown) {
       recordModelCooldown(FALLBACK_MODEL, fallbackErr, cooldownState);
       throw fallbackErr;
@@ -795,116 +1220,119 @@ export async function generateExplanation(
   const resolveClient = runtimeDeps?.getClient ?? getClient;
   const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
-    const ai = resolveClient();
-    const langInstruction = buildLanguageInstruction(language);
-    const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-    const contextBlock = formatOptionalConversationContext(conversationHistory);
-    const prompt = [
-      contextBlock,
-      `Student input (topic, concept, or question): "${topic}"\n\nTeach this clearly and thoroughly for a student.`,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+  return inFlight.runUserScopedInFlight(
+    dedupeKey,
+    async (abortSignal) => {
+      const ai = resolveClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const contextBlock = formatOptionalConversationContext(conversationHistory);
+      const prompt = [
+        contextBlock,
+        `Student input (topic, concept, or question): "${topic}"\n\nTeach this clearly and thoroughly for a student.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
-    const response = await generateContentWithFallback(
-      ai,
-      prompt,
-      {
-        systemInstruction: [
-            'You are StudyMate AI, a general-purpose, expert multilingual tutor.',
-            GENERAL_PEDAGOGY_GUIDANCE,
-            langInstruction,
-            modeGuidance,
-            'Break difficult concepts into 4 to 6 clear, progressive steps starting from fundamentals and moving toward deeper concepts. Include a concrete, relatable real-world example, 3 to 4 crisp takeaways, and a Glossary of 4 to 6 key subject-specific vocabulary terms used in your explanation (each with a crisp definition and short context example).',
-          ].join(' '),
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detectedLanguage: {
-                type: Type.STRING,
-                description: 'Human-readable name of the detected/used response language (e.g., "English", "हिन्दी", "Hinglish", "Español", "தமிழ்").',
-              },
-              title: { type: Type.STRING, description: 'Clear topic title in the target language.' },
-              summary: {
-                type: Type.STRING,
-                description: 'A 2-3 sentence intuitive overview of the topic or direct answer to the question.',
-              },
-              coreExplanation: {
-                type: Type.STRING,
-                description:
-                  'A clear, student-friendly explanation starting from basic concepts and building up to advanced ideas, tailored to the chosen learning mode.',
-              },
-              realWorldExample: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  scenario: {
-                    type: Type.STRING,
-                    description: 'A concrete everyday or practical scenario illustrating the concept.',
-                  },
-                  connection: {
-                    type: Type.STRING,
-                    description: 'How this scenario directly demonstrates the core idea.',
-                  },
+      const response = await generateContentWithFallback(
+        ai,
+        prompt,
+        {
+          systemInstruction: [
+              'You are StudyMate AI, a general-purpose, expert multilingual tutor.',
+              GENERAL_PEDAGOGY_GUIDANCE,
+              langInstruction,
+              modeGuidance,
+              'Break difficult concepts into 4 to 6 clear, progressive steps starting from fundamentals and moving toward deeper concepts. Include a concrete, relatable real-world example, 3 to 4 crisp takeaways, and a Glossary of 4 to 6 key subject-specific vocabulary terms used in your explanation (each with a crisp definition and short context example).',
+            ].join(' '),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                detectedLanguage: {
+                  type: Type.STRING,
+                  description: 'Human-readable name of the detected/used response language (e.g., "English", "हिन्दी", "Hinglish", "Español", "தமிழ்").',
                 },
-                required: ['title', 'scenario', 'connection'],
-              },
-              steps: {
-                type: Type.ARRAY,
-                items: {
+                title: { type: Type.STRING, description: 'Clear topic title in the target language.' },
+                summary: {
+                  type: Type.STRING,
+                  description: 'A 2-3 sentence intuitive overview of the topic or direct answer to the question.',
+                },
+                coreExplanation: {
+                  type: Type.STRING,
+                  description:
+                    'A clear, student-friendly explanation starting from basic concepts and building up to advanced ideas, tailored to the chosen learning mode.',
+                },
+                realWorldExample: {
                   type: Type.OBJECT,
                   properties: {
-                    stepNumber: { type: Type.INTEGER },
-                    heading: { type: Type.STRING },
-                    detail: { type: Type.STRING },
-                  },
-                  required: ['stepNumber', 'heading', 'detail'],
-                },
-              },
-              keyTakeaways: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              glossary: {
-                type: Type.ARRAY,
-                description:
-                  '4 to 6 essential subject-specific vocabulary terms, acronyms, or concepts appearing in this explanation.',
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    term: {
+                    title: { type: Type.STRING },
+                    scenario: {
                       type: Type.STRING,
-                      description: 'Exact key term, acronym, or concept name.',
+                      description: 'A concrete everyday or practical scenario illustrating the concept.',
                     },
-                    definition: {
+                    connection: {
                       type: Type.STRING,
-                      description: 'Clear, beginner-friendly 1 to 2 sentence definition in the target language.',
-                    },
-                    contextExample: {
-                      type: Type.STRING,
-                      description: 'Short 1-sentence example showing how the term applies to this topic.',
+                      description: 'How this scenario directly demonstrates the core idea.',
                     },
                   },
-                  required: ['term', 'definition', 'contextExample'],
+                  required: ['title', 'scenario', 'connection'],
+                },
+                steps: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      stepNumber: { type: Type.INTEGER },
+                      heading: { type: Type.STRING },
+                      detail: { type: Type.STRING },
+                    },
+                    required: ['stepNumber', 'heading', 'detail'],
+                  },
+                },
+                keyTakeaways: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                glossary: {
+                  type: Type.ARRAY,
+                  description:
+                    '4 to 6 essential subject-specific vocabulary terms, acronyms, or concepts appearing in this explanation.',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      term: {
+                        type: Type.STRING,
+                        description: 'Exact key term, acronym, or concept name.',
+                      },
+                      definition: {
+                        type: Type.STRING,
+                        description: 'Clear, beginner-friendly 1 to 2 sentence definition in the target language.',
+                      },
+                      contextExample: {
+                        type: Type.STRING,
+                        description: 'Short 1-sentence example showing how the term applies to this topic.',
+                      },
+                    },
+                    required: ['term', 'definition', 'contextExample'],
+                  },
                 },
               },
+              required: [
+                'title',
+                'summary',
+                'coreExplanation',
+                'realWorldExample',
+                'steps',
+                'keyTakeaways',
+                'glossary',
+              ],
             },
-            required: [
-              'title',
-              'summary',
-              'coreExplanation',
-              'realWorldExample',
-              'steps',
-              'keyTakeaways',
-              'glossary',
-            ],
           },
-        },
-        ThinkingLevel.LOW,
-        cooldownState
-      );
+          ThinkingLevel.LOW,
+          cooldownState,
+          { ...runtimeDeps?.requestBudget, abortSignal }
+        );
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
@@ -937,7 +1365,9 @@ export async function generateExplanation(
         ...parsed,
         glossary: cleanedGlossary,
       };
-  });
+    },
+    runtimeDeps?.abortSignal
+  );
 }
 
 interface RawSolvePayload extends SolveResponse {
@@ -1366,41 +1796,52 @@ export async function solveQuestion(
   const resolveClient = runtimeDeps?.getClient ?? getClient;
   const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
-    const ai = resolveClient();
-    const langInstruction = buildLanguageInstruction(language);
-    const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-    const systemInstruction = buildSolveSystemInstruction(langInstruction, modeGuidance);
+  return inFlight.runUserScopedInFlight(
+    dedupeKey,
+    async (abortSignal) => {
+      const ai = resolveClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const systemInstruction = buildSolveSystemInstruction(langInstruction, modeGuidance);
 
-    const parts: Part[] = [];
-    if (image) {
-      parts.push({
-        inlineData: {
-          mimeType: image.mimeType,
-          data: image.data,
+      const parts: Part[] = [];
+      if (image) {
+        parts.push({
+          inlineData: {
+            mimeType: image.mimeType,
+            data: image.data,
+          },
+        });
+      }
+
+      const textPrompt = image
+        ? questionText
+          ? `Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions), following these extra student instructions: "${questionText}". If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.`
+          : 'Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions). If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.'
+        : buildContextAwareSolvePrompt(questionText, conversationHistory);
+
+      parts.push({ text: textPrompt });
+
+      const totalDeadlineMs =
+        runtimeDeps?.requestBudget?.totalDeadlineMs ??
+        Date.now() + (runtimeDeps?.requestBudget?.totalBudgetMs ?? DEFAULT_TOTAL_REQUEST_BUDGET_MS);
+
+      const response = await generateContentWithFallback(
+        ai,
+        { role: 'user', parts },
+        {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: SOLVE_RESPONSE_SCHEMA,
         },
-      });
-    }
-
-    const textPrompt = image
-      ? questionText
-        ? `Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions), following these extra student instructions: "${questionText}". If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.`
-        : 'Read the entire question or problem from the uploaded image carefully (preserving all symbols, numbers, signs, and conditions). If anything is unclear or missing, ask for clarification instead of guessing; otherwise solve it completely step by step.'
-      : buildContextAwareSolvePrompt(questionText, conversationHistory);
-
-    parts.push({ text: textPrompt });
-
-    const response = await generateContentWithFallback(
-      ai,
-      { role: 'user', parts },
-      {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: SOLVE_RESPONSE_SCHEMA,
-      },
-      ThinkingLevel.MEDIUM,
-      cooldownState
-    );
+        ThinkingLevel.MEDIUM,
+        cooldownState,
+        {
+          perAttemptTimeoutMs: runtimeDeps?.requestBudget?.perAttemptTimeoutMs,
+          totalDeadlineMs,
+          abortSignal,
+        }
+      );
 
   const rawText = (response.text ?? '').trim();
   if (!rawText) {
@@ -1427,8 +1868,12 @@ export async function solveQuestion(
     parsed.finalAnswer
   );
 
-  // Automatic correction pass if deterministic verification detects an error
-  if (verification.status === 'failed') {
+  // Automatic correction pass if deterministic verification detects an error and budget remains
+  if (
+    verification.status === 'failed' &&
+    !abortSignal?.aborted &&
+    totalDeadlineMs - Date.now() >= 10_000
+  ) {
     const repairPrompt = [
       `Original student input: "${questionText || parsed.detectedQuestion}"`,
       `Your previous answer was: "${parsed.finalAnswer}"`,
@@ -1463,7 +1908,12 @@ export async function solveQuestion(
           responseSchema: SOLVE_RESPONSE_SCHEMA,
         },
         ThinkingLevel.MEDIUM,
-        cooldownState
+        cooldownState,
+        {
+          perAttemptTimeoutMs: runtimeDeps?.requestBudget?.perAttemptTimeoutMs,
+          totalDeadlineMs,
+          abortSignal,
+        }
       );
 
       const repairRaw = (repairResponse.text ?? '').trim();
@@ -1475,7 +1925,10 @@ export async function solveQuestion(
           parsed.finalAnswer
         );
       }
-    } catch {
+    } catch (repairErr) {
+      if (isClientRequestAbortedError(repairErr) || abortSignal?.aborted) {
+        throw new ClientRequestAbortedError();
+      }
       // Keep original parsed response and report honest failed verification status
     }
   }
@@ -1494,7 +1947,9 @@ export async function solveQuestion(
         verificationDetails: finalVerificationDetails,
         verifiedComputedResult: verification.computedResult,
       };
-  });
+    },
+    runtimeDeps?.abortSignal
+  );
 }
 
 export function buildSmartNotesPrompt(
@@ -1562,132 +2017,137 @@ export async function generateSmartNotes(
   const resolveClient = runtimeDeps?.getClient ?? getClient;
   const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
-    const ai = resolveClient();
-    const langInstruction = buildLanguageInstruction(language);
-    const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-    const contextBlock = formatOptionalConversationContext(conversationHistory);
-    const basePrompt = buildSmartNotesPrompt(topic, learningMode);
-    const prompt = contextBlock ? `${contextBlock}\n\n${basePrompt}` : basePrompt;
-    const systemInstruction = buildSmartNotesSystemInstruction(
-      langInstruction,
-      modeGuidance,
-      learningMode
-    );
-
-    const response = await generateContentWithFallback(
-      ai,
-      prompt,
-        {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detectedLanguage: {
-                type: Type.STRING,
-                description: 'Human-readable name of the detected/used response language.',
-              },
-              topicTitle: {
-                type: Type.STRING,
-                description: 'Clear, accurate title reflecting all requested topics.',
-              },
-              overview: {
-                type: Type.STRING,
-                description:
-                  'Concise high-level orientation explaining how the covered topics connect together, without repeating section details verbatim.',
-              },
-              sections: {
-                type: Type.ARRAY,
-                description:
-                  'Ordered list of structured sections covering EVERY topic and subtopic explicitly requested by the user (use as many sections as needed; never omit requested topics to save space), plus exam traps if requested and a concluding Quick Revision Summary section.',
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    heading: {
-                      type: Type.STRING,
-                      description: 'Clear section heading naming the specific topic/subtopic.',
-                    },
-                    summary: {
-                      type: Type.STRING,
-                      description:
-                        'Substantive conceptual explanation of what it is, why it matters, and how it works. Include Markdown pipe tables (| Col | Col |\\n| --- | --- |) for comparisons and fenced ```text flow/state-transition diagrams where processes, lifecycles, or architectures apply.',
-                    },
-                    bullets: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
-                      description:
-                        'Substantive, non-repetitive bullet points detailing mechanisms, components, transition triggers, rules, or pitfalls.',
-                    },
-                    example: {
-                      type: Type.STRING,
-                      description:
-                        'Concrete beginner-friendly walkthrough, everyday analogy, trace, or short code/formula example illustrating the concept.',
-                    },
-                  },
-                  required: ['heading', 'summary', 'bullets', 'example'],
-                },
-              },
-              keyDefinitions: {
-                type: Type.ARRAY,
-                description:
-                  'Crisp formal definitions for all important technical terms covered across the requested topics.',
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    term: { type: Type.STRING },
-                    definition: { type: Type.STRING },
-                  },
-                  required: ['term', 'definition'],
-                },
-              },
-              quickReviewChecklist: {
-                type: Type.ARRAY,
-                description:
-                  'Actionable active-recall revision checklist items covering every requested topic, comparison, and exam trap.',
-                items: { type: Type.STRING },
-              },
-            },
-            required: ['topicTitle', 'overview', 'sections', 'keyDefinitions', 'quickReviewChecklist'],
-          },
-        },
-        ThinkingLevel.MEDIUM,
-        cooldownState
+  return inFlight.runUserScopedInFlight(
+    dedupeKey,
+    async (abortSignal) => {
+      const ai = resolveClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const contextBlock = formatOptionalConversationContext(conversationHistory);
+      const basePrompt = buildSmartNotesPrompt(topic, learningMode);
+      const prompt = contextBlock ? `${contextBlock}\n\n${basePrompt}` : basePrompt;
+      const systemInstruction = buildSmartNotesSystemInstruction(
+        langInstruction,
+        modeGuidance,
+        learningMode
       );
 
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        throw new UserSafeStudyError('The AI returned empty notes. Please try again.', 502);
-      }
+      const response = await generateContentWithFallback(
+        ai,
+        prompt,
+          {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                detectedLanguage: {
+                  type: Type.STRING,
+                  description: 'Human-readable name of the detected/used response language.',
+                },
+                topicTitle: {
+                  type: Type.STRING,
+                  description: 'Clear, accurate title reflecting all requested topics.',
+                },
+                overview: {
+                  type: Type.STRING,
+                  description:
+                    'Concise high-level orientation explaining how the covered topics connect together, without repeating section details verbatim.',
+                },
+                sections: {
+                  type: Type.ARRAY,
+                  description:
+                    'Ordered list of structured sections covering EVERY topic and subtopic explicitly requested by the user (use as many sections as needed; never omit requested topics to save space), plus exam traps if requested and a concluding Quick Revision Summary section.',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      heading: {
+                        type: Type.STRING,
+                        description: 'Clear section heading naming the specific topic/subtopic.',
+                      },
+                      summary: {
+                        type: Type.STRING,
+                        description:
+                          'Substantive conceptual explanation of what it is, why it matters, and how it works. Include Markdown pipe tables (| Col | Col |\\n| --- | --- |) for comparisons and fenced ```text flow/state-transition diagrams where processes, lifecycles, or architectures apply.',
+                      },
+                      bullets: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description:
+                          'Substantive, non-repetitive bullet points detailing mechanisms, components, transition triggers, rules, or pitfalls.',
+                      },
+                      example: {
+                        type: Type.STRING,
+                        description:
+                          'Concrete beginner-friendly walkthrough, everyday analogy, trace, or short code/formula example illustrating the concept.',
+                      },
+                    },
+                    required: ['heading', 'summary', 'bullets', 'example'],
+                  },
+                },
+                keyDefinitions: {
+                  type: Type.ARRAY,
+                  description:
+                    'Crisp formal definitions for all important technical terms covered across the requested topics.',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      term: { type: Type.STRING },
+                      definition: { type: Type.STRING },
+                    },
+                    required: ['term', 'definition'],
+                  },
+                },
+                quickReviewChecklist: {
+                  type: Type.ARRAY,
+                  description:
+                    'Actionable active-recall revision checklist items covering every requested topic, comparison, and exam trap.',
+                  items: { type: Type.STRING },
+                },
+              },
+              required: ['topicTitle', 'overview', 'sections', 'keyDefinitions', 'quickReviewChecklist'],
+            },
+          },
+          ThinkingLevel.MEDIUM,
+          cooldownState,
+          { ...runtimeDeps?.requestBudget, abortSignal }
+        );
 
-      const parsed = parseJsonSafely<SmartNotesResponse>(rawText);
-      return {
-        detectedLanguage: parsed.detectedLanguage,
-        topicTitle: (parsed.topicTitle || topic).trim(),
-        overview: (parsed.overview || '').trim(),
-        sections: Array.isArray(parsed.sections)
-          ? parsed.sections.map((section) => ({
-              heading: String(section?.heading || '').trim(),
-              summary: String(section?.summary || '').trim(),
-              bullets: Array.isArray(section?.bullets)
-                ? section.bullets.map((b) => String(b || '').trim()).filter(Boolean)
-                : [],
-              example: String(section?.example || '').trim(),
-            }))
-          : [],
-        keyDefinitions: Array.isArray(parsed.keyDefinitions)
-          ? parsed.keyDefinitions
-              .map((def) => ({
-                term: String(def?.term || '').trim(),
-                definition: String(def?.definition || '').trim(),
+        const rawText = (response.text ?? '').trim();
+        if (!rawText) {
+          throw new UserSafeStudyError('The AI returned empty notes. Please try again.', 502);
+        }
+
+        const parsed = parseJsonSafely<SmartNotesResponse>(rawText);
+        return {
+          detectedLanguage: parsed.detectedLanguage,
+          topicTitle: (parsed.topicTitle || topic).trim(),
+          overview: (parsed.overview || '').trim(),
+          sections: Array.isArray(parsed.sections)
+            ? parsed.sections.map((section) => ({
+                heading: String(section?.heading || '').trim(),
+                summary: String(section?.summary || '').trim(),
+                bullets: Array.isArray(section?.bullets)
+                  ? section.bullets.map((b) => String(b || '').trim()).filter(Boolean)
+                  : [],
+                example: String(section?.example || '').trim(),
               }))
-              .filter((def) => def.term && def.definition)
-          : [],
-        quickReviewChecklist: Array.isArray(parsed.quickReviewChecklist)
-          ? parsed.quickReviewChecklist.map((item) => String(item || '').trim()).filter(Boolean)
-          : [],
-      };
-  });
+            : [],
+          keyDefinitions: Array.isArray(parsed.keyDefinitions)
+            ? parsed.keyDefinitions
+                .map((def) => ({
+                  term: String(def?.term || '').trim(),
+                  definition: String(def?.definition || '').trim(),
+                }))
+                .filter((def) => def.term && def.definition)
+            : [],
+          quickReviewChecklist: Array.isArray(parsed.quickReviewChecklist)
+            ? parsed.quickReviewChecklist.map((item) => String(item || '').trim()).filter(Boolean)
+            : [],
+        };
+    },
+    runtimeDeps?.abortSignal
+  );
 }
 
 export async function generateQuiz(
@@ -1695,13 +2155,26 @@ export async function generateQuiz(
   language: LanguageCode,
   learningMode: LearningModeId,
   conversationHistory?: SolveHistoryTurn[],
-  runtimeDeps?: StudyRuntimeDeps
+  runtimeDeps?: StudyRuntimeDeps,
+  userId?: string
 ): Promise<QuizResponse> {
-  const ai = (runtimeDeps?.getClient ?? getClient)();
+  const dedupeKey = buildStudyOperationKey('quiz', userId, [
+    topic.trim(),
+    language,
+    learningMode,
+    (conversationHistory ?? []).map((m) => [m.role, m.text]),
+  ]);
+  const inFlight = runtimeDeps?.inFlight ?? defaultInFlightDeduplicator;
+  const resolveClient = runtimeDeps?.getClient ?? getClient;
   const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
-  const langInstruction = buildLanguageInstruction(language);
-  const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
-  const contextBlock = formatOptionalConversationContext(conversationHistory);
+
+  return inFlight.runUserScopedInFlight(
+    dedupeKey,
+    async (abortSignal) => {
+      const ai = resolveClient();
+      const langInstruction = buildLanguageInstruction(language);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+      const contextBlock = formatOptionalConversationContext(conversationHistory);
 
   const quizSystemInstruction = [
     'You are StudyMate AI, a general-purpose educational assessment designer.',
@@ -1938,8 +2411,12 @@ export async function generateQuiz(
   let topicTitle = '';
   let rejectionFeedback: string[] = [];
   let sawParseOrTruncationFailure = false;
+  let lastTimeoutError: unknown = null;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS && acceptedQuestions.length < TARGET_COUNT; attempt++) {
+    if (abortSignal?.aborted) {
+      throw new ClientRequestAbortedError();
+    }
     const remainingBudgetMs = TOTAL_BUDGET_MS - (Date.now() - startedAt);
     if (remainingBudgetMs < 5_000) {
       break;
@@ -1960,7 +2437,10 @@ export async function generateQuiz(
       .filter(Boolean)
       .join('\n\n');
 
-    const perAttemptTimeoutMs = Math.min(30_000, remainingBudgetMs);
+    const perAttemptTimeoutMs = Math.min(
+      runtimeDeps?.requestBudget?.quizStreamTimeoutMs ?? 30_000,
+      remainingBudgetMs
+    );
     const thinkingLevel =
       attempt === 1 && !sawParseOrTruncationFailure ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM;
 
@@ -1977,15 +2457,20 @@ export async function generateQuiz(
         thinkingLevel,
         {
           timeoutMs: perAttemptTimeoutMs,
+          perAttemptTimeoutMs: runtimeDeps?.requestBudget?.quizAttemptTimeoutMs,
           maxChars: 28_000,
           maxSingleStringLength: 6_000,
         },
-        cooldownState
+        cooldownState,
+        abortSignal
       );
     } catch (err: unknown) {
+      if (isClientRequestAbortedError(err) || abortSignal?.aborted) {
+        throw new ClientRequestAbortedError();
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/timed out/i.test(msg)) {
-        sawParseOrTruncationFailure = true;
+        lastTimeoutError = err;
         rejectionFeedback = [
           '- Previous attempt took too long. Return concise questions, options, and short explanations under 250 characters.',
         ];
@@ -2081,6 +2566,9 @@ export async function generateQuiz(
   }
 
   if (acceptedQuestions.length < TARGET_COUNT) {
+    if (lastTimeoutError && acceptedQuestions.length === 0) {
+      throw lastTimeoutError;
+    }
     if (sawParseOrTruncationFailure && acceptedQuestions.length === 0) {
       throw new UserSafeStudyError(
         'Could not generate a complete quiz because the AI response was incomplete. Please try again.',
@@ -2098,67 +2586,86 @@ export async function generateQuiz(
     topicTitle: topicTitle || topic,
     questions: acceptedQuestions,
   };
+    },
+    runtimeDeps?.abortSignal
+  );
 }
 
 export async function generateChatReply(
   messages: ChatApiMessage[],
   language: LanguageCode,
   learningMode: LearningModeId,
-  runtimeDeps?: StudyRuntimeDeps
+  runtimeDeps?: StudyRuntimeDeps,
+  userId?: string
 ): Promise<string> {
-  const ai = (runtimeDeps?.getClient ?? getClient)();
+  const dedupeKey = buildStudyOperationKey('chat', userId, [
+    language,
+    learningMode,
+    messages.map((m) => [m.role, m.text.trim(), m.image ? [m.image.mimeType, m.image.data] : null]),
+  ]);
+  const inFlight = runtimeDeps?.inFlight ?? defaultInFlightDeduplicator;
+  const resolveClient = runtimeDeps?.getClient ?? getClient;
   const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
-  const langInstruction = buildLanguageInstruction(language, true);
-  const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
 
-  const contents: Content[] = messages.map((msg) => {
-    const parts: Part[] = [];
-    if (msg.image) {
-      parts.push({
-        inlineData: {
-          mimeType: msg.image.mimeType,
-          data: msg.image.data,
-        },
+  return inFlight.runUserScopedInFlight(
+    dedupeKey,
+    async (abortSignal) => {
+      const ai = resolveClient();
+      const langInstruction = buildLanguageInstruction(language, true);
+      const modeGuidance = LEARNING_MODE_GUIDANCE[learningMode];
+
+      const contents: Content[] = messages.map((msg) => {
+        const parts: Part[] = [];
+        if (msg.image) {
+          parts.push({
+            inlineData: {
+              mimeType: msg.image.mimeType,
+              data: msg.image.data,
+            },
+          });
+        }
+        const textContent =
+          msg.text.trim() ||
+          (msg.image ? 'Please read this image and solve or explain what is shown.' : '');
+        if (textContent) {
+          parts.push({ text: textContent });
+        }
+        return {
+          role: msg.role,
+          parts,
+        };
       });
-    }
-    const textContent =
-      msg.text.trim() ||
-      (msg.image ? 'Please read this image and solve or explain what is shown.' : '');
-    if (textContent) {
-      parts.push({ text: textContent });
-    }
-    return {
-      role: msg.role,
-      parts,
-    };
-  });
 
-  const response = await generateContentWithFallback(
-    ai,
-    contents,
-    {
-      systemInstruction: [
-        'You are StudyMate AI in interactive Conversational Chat Mode — a patient, high-quality multilingual tutor.',
-        GENERAL_PEDAGOGY_GUIDANCE,
-        langInstruction,
-        modeGuidance,
-        'CONVERSATIONAL & TUTORING GUIDELINES:',
-        '1. Maintain full context from previous turns in this conversation. If the student says "solve the same problem using non-preemptive scheduling", "repeat with Round Robin", "change quantum to 2", or refers to prior data/tables/equations, reuse the exact process table, numbers, and rules from the earlier conversation turn immediately without asking them to re-enter it.',
-        '2. FOLLOW-UP RULE (CRITICAL): When the student asks a follow-up question about a specific step, formula, or detail (e.g., "why did we do step 2?", "explain that part more simply", "where did that number come from?"), focus directly on explaining THAT specific step or detail in simpler, beginner-friendly words with concrete intermediate values — do NOT restart the whole solution from Step 1 unless they ask.',
-        '3. Allow the student to switch topics naturally at any moment without telling them to start over.',
-        '4. SOLVING RULE: Whenever the student presents a math, numerical, calculus, probability, physics, chemistry, COA, OS scheduling, logical reasoning, or programming problem (via text or an uploaded image), solve it completely in as many steps as needed (never rushing or capping steps). For CPU scheduling, verify Gantt chart, CT, TAT = CT - AT, WT = TAT - BT, and averages carefully. Show every calculation/substitution, explain WHY each step is done and any formula when it first appears, use readable headings/equations/bullets, and finish with: Final Answer, Verification/Check, and Main Concept Learned. Adjust depth to difficulty.',
-      ].join(' '),
+      const response = await generateContentWithFallback(
+        ai,
+        contents,
+        {
+          systemInstruction: [
+            'You are StudyMate AI in interactive Conversational Chat Mode — a patient, high-quality multilingual tutor.',
+            GENERAL_PEDAGOGY_GUIDANCE,
+            langInstruction,
+            modeGuidance,
+            'CONVERSATIONAL & TUTORING GUIDELINES:',
+            '1. Maintain full context from previous turns in this conversation. If the student says "solve the same problem using non-preemptive scheduling", "repeat with Round Robin", "change quantum to 2", or refers to prior data/tables/equations, reuse the exact process table, numbers, and rules from the earlier conversation turn immediately without asking them to re-enter it.',
+            '2. FOLLOW-UP RULE (CRITICAL): When the student asks a follow-up question about a specific step, formula, or detail (e.g., "why did we do step 2?", "explain that part more simply", "where did that number come from?"), focus directly on explaining THAT specific step or detail in simpler, beginner-friendly words with concrete intermediate values — do NOT restart the whole solution from Step 1 unless they ask.',
+            '3. Allow the student to switch topics naturally at any moment without telling them to start over.',
+            '4. SOLVING RULE: Whenever the student presents a math, numerical, calculus, probability, physics, chemistry, COA, OS scheduling, logical reasoning, or programming problem (via text or an uploaded image), solve it completely in as many steps as needed (never rushing or capping steps). For CPU scheduling, verify Gantt chart, CT, TAT = CT - AT, WT = TAT - BT, and averages carefully. Show every calculation/substitution, explain WHY each step is done and any formula when it first appears, use readable headings/equations/bullets, and finish with: Final Answer, Verification/Check, and Main Concept Learned. Adjust depth to difficulty.',
+          ].join(' '),
+        },
+        ThinkingLevel.MEDIUM,
+        cooldownState,
+        { ...runtimeDeps?.requestBudget, abortSignal }
+      );
+
+      const replyText = (response.text ?? '').trim();
+      if (!replyText) {
+        throw new UserSafeStudyError('The AI returned an empty response. Please try again.', 502);
+      }
+
+      return replyText;
     },
-    ThinkingLevel.MEDIUM,
-    cooldownState
+    runtimeDeps?.abortSignal
   );
-
-  const replyText = (response.text ?? '').trim();
-  if (!replyText) {
-    throw new Error('The AI returned an empty response. Please try again.');
-  }
-
-  return replyText;
 }
 
 const DIFFICULTY_SPEC: Record<
@@ -2238,7 +2745,9 @@ export async function generateAdaptiveQuestion(
   const resolveClient = runtimeDeps?.getClient ?? getClient;
   const cooldownState = runtimeDeps?.modelCooldownState ?? defaultModelCooldownState;
 
-  return inFlight.runUserScopedInFlight(dedupeKey, async () => {
+  return inFlight.runUserScopedInFlight(
+    dedupeKey,
+    async (abortSignal) => {
       const ai = resolveClient();
       const langInstruction = buildLanguageInstruction(params.language);
       const diffSpec = DIFFICULTY_SPEC[params.targetDifficulty];
@@ -2418,10 +2927,19 @@ export async function generateAdaptiveQuestion(
       };
 
       const MAX_ATTEMPTS = 3;
+      const totalDeadlineMs =
+        runtimeDeps?.requestBudget?.totalDeadlineMs ??
+        Date.now() + (runtimeDeps?.requestBudget?.totalBudgetMs ?? 60_000);
       let retryFeedback = '';
       let lastValidationErrors: string[] = [];
 
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        if (abortSignal?.aborted) {
+          throw new ClientRequestAbortedError();
+        }
+        if (attempt > 1 && totalDeadlineMs - Date.now() < 6_000) {
+          break;
+        }
         const attemptPrompt = retryFeedback
           ? `${basePrompt}\n\nPREVIOUS CANDIDATE REJECTED BY DETERMINISTIC VERIFIER (fix EVERY error below and generate a clean, valid replacement):\n${retryFeedback}`
           : basePrompt;
@@ -2435,7 +2953,12 @@ export async function generateAdaptiveQuestion(
             responseSchema: adaptiveResponseSchema,
           },
           ThinkingLevel.MEDIUM,
-          cooldownState
+          cooldownState,
+          {
+            perAttemptTimeoutMs: runtimeDeps?.requestBudget?.perAttemptTimeoutMs,
+            totalDeadlineMs,
+            abortSignal,
+          }
         );
 
         const rawText = (response.text ?? '').trim();
@@ -2543,17 +3066,22 @@ export async function generateAdaptiveQuestion(
         'Could not verify an accurate, non-duplicate adaptive practice question. Please try again.',
         502
       );
-  });
+    },
+    runtimeDeps?.abortSignal
+  );
 }
 
-export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}) {
-  const inFlight = createInFlightDeduplicator();
-  const modelCooldownState: ModelCooldownStateMap = {};
-  const runtimeDeps: StudyRuntimeDeps = {
+export function createStudyHandlers(deps: StudyRuntimeDeps = {}) {
+  const inFlight = deps.inFlight ?? createInFlightDeduplicator();
+  const modelCooldownState: ModelCooldownStateMap = deps.modelCooldownState ?? {};
+  const baseDeps: StudyRuntimeDeps = {
     getClient: deps.getClient,
     inFlight,
     modelCooldownState,
+    requestBudget: deps.requestBudget,
   };
+  const withSignal = (abortSignal?: AbortSignal): StudyRuntimeDeps =>
+    abortSignal ? { ...baseDeps, abortSignal } : baseDeps;
 
   return {
     generateExplanation: (
@@ -2561,7 +3089,8 @@ export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}
       language: LanguageCode,
       learningMode: LearningModeId,
       conversationHistory?: SolveHistoryTurn[],
-      userId?: string
+      userId?: string,
+      requestDeps?: StudyRuntimeDeps
     ) =>
       generateExplanation(
         topic,
@@ -2569,7 +3098,7 @@ export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}
         learningMode,
         conversationHistory,
         userId,
-        runtimeDeps
+        requestDeps?.abortSignal ? withSignal(requestDeps.abortSignal) : baseDeps
       ),
     solveQuestion: (
       questionText: string,
@@ -2577,7 +3106,8 @@ export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}
       language: LanguageCode,
       learningMode: LearningModeId,
       conversationHistory?: SolveHistoryTurn[],
-      userId?: string
+      userId?: string,
+      requestDeps?: StudyRuntimeDeps
     ) =>
       solveQuestion(
         questionText,
@@ -2586,14 +3116,15 @@ export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}
         learningMode,
         conversationHistory,
         userId,
-        runtimeDeps
+        requestDeps?.abortSignal ? withSignal(requestDeps.abortSignal) : baseDeps
       ),
     generateSmartNotes: (
       topic: string,
       language: LanguageCode,
       learningMode: LearningModeId,
       conversationHistory?: SolveHistoryTurn[],
-      userId?: string
+      userId?: string,
+      requestDeps?: StudyRuntimeDeps
     ) =>
       generateSmartNotes(
         topic,
@@ -2601,39 +3132,58 @@ export function createStudyHandlers(deps: { getClient?: () => GoogleGenAI } = {}
         learningMode,
         conversationHistory,
         userId,
-        runtimeDeps
+        requestDeps?.abortSignal ? withSignal(requestDeps.abortSignal) : baseDeps
       ),
     generateQuiz: (
       topic: string,
       language: LanguageCode,
       learningMode: LearningModeId,
-      conversationHistory?: SolveHistoryTurn[]
+      conversationHistory?: SolveHistoryTurn[],
+      requestDeps?: StudyRuntimeDeps,
+      userId?: string
     ) =>
       generateQuiz(
         topic,
         language,
         learningMode,
         conversationHistory,
-        runtimeDeps
+        requestDeps?.abortSignal ? withSignal(requestDeps.abortSignal) : baseDeps,
+        userId
       ),
-    generateAdaptiveQuestion: (params: {
-      topic: string;
-      language: LanguageCode;
-      targetDifficulty: DifficultyLevel;
-      targetConcept?: string;
-      availableConcepts?: ConceptInfo[];
-      conceptStats?: AdaptiveConceptStatInput[];
-      recentQuestions?: string[];
-      sessionHistory?: SessionQuestionHistoryEntry[];
-      sessionStreak?: number;
-      reinforceDifferentAngle?: boolean;
-      userId?: string;
-    }) => generateAdaptiveQuestion(params, runtimeDeps),
+    generateAdaptiveQuestion: (
+      params: {
+        topic: string;
+        language: LanguageCode;
+        targetDifficulty: DifficultyLevel;
+        targetConcept?: string;
+        availableConcepts?: ConceptInfo[];
+        conceptStats?: AdaptiveConceptStatInput[];
+        recentQuestions?: string[];
+        sessionHistory?: SessionQuestionHistoryEntry[];
+        sessionStreak?: number;
+        reinforceDifferentAngle?: boolean;
+        userId?: string;
+      },
+      requestDeps?: StudyRuntimeDeps
+    ) =>
+      generateAdaptiveQuestion(
+        params,
+        requestDeps?.abortSignal ? withSignal(requestDeps.abortSignal) : baseDeps
+      ),
     generateChatReply: (
       messages: ChatApiMessage[],
       language: LanguageCode,
-      learningMode: LearningModeId
-    ) => generateChatReply(messages, language, learningMode, runtimeDeps),
+      learningMode: LearningModeId,
+      requestDeps?: StudyRuntimeDeps,
+      userId?: string
+    ) =>
+      generateChatReply(
+        messages,
+        language,
+        learningMode,
+        requestDeps?.abortSignal ? withSignal(requestDeps.abortSignal) : baseDeps,
+        userId
+      ),
     getInFlightCount: () => inFlight.getInFlightCount(),
   };
 }

@@ -5,12 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ClientRequestAbortedError,
   formatGeminiError,
   generateAdaptiveQuestion,
   generateChatReply,
   generateExplanation,
   generateQuiz,
   generateSmartNotes,
+  isClientRequestAbortedError,
   solveQuestion,
 } from './server/gemini.ts';
 import {
@@ -135,6 +137,57 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
   }
 
+  function trackClientAbort(res: Response): {
+    signal: AbortSignal;
+    cleanup: () => void;
+    isAborted: () => boolean;
+  } {
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded && !controller.signal.aborted) {
+        controller.abort(new ClientRequestAbortedError());
+      }
+    };
+    const cleanup = () => {
+      res.off('close', onClose);
+      res.off('finish', cleanup);
+    };
+    res.on('close', onClose);
+    res.on('finish', cleanup);
+    return {
+      signal: controller.signal,
+      cleanup,
+      isAborted: () => controller.signal.aborted || res.destroyed || res.writableEnded,
+    };
+  }
+
+  function handleAbortedStudyRequest(
+    res: Response,
+    reservation: StudyQuotaReservation
+  ): void {
+    reservation.release();
+    if (!res.writableEnded && !res.headersSent) {
+      res.status(499).json({ error: 'The request was cancelled.' });
+    }
+  }
+
+  function handleStudyErrorResponse(
+    res: Response,
+    reservation: StudyQuotaReservation,
+    requestAbort: { signal: AbortSignal },
+    err: unknown
+  ): void {
+    if (isClientRequestAbortedError(err) || requestAbort.signal.aborted) {
+      handleAbortedStudyRequest(res, reservation);
+      return;
+    }
+    reservation.release();
+    if (!res.writableEnded && !res.headersSent) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  }
+
   async function commitStudyQuotaOrRespond(
     res: Response,
     reservation: StudyQuotaReservation
@@ -222,21 +275,27 @@ export async function createApp(options: CreateAppOptions = {}) {
     if (!reservation) return;
 
     const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
+    const requestAbort = trackClientAbort(res);
     try {
       const data = await handlers.generateExplanation(
         parsed.topic,
         parsed.language,
         parsed.learningMode,
         historyResult.data,
-        uid
+        uid,
+        { abortSignal: requestAbort.signal }
       );
+      if (requestAbort.isAborted()) {
+        handleAbortedStudyRequest(res, reservation);
+        return;
+      }
       const quota = await commitStudyQuotaOrRespond(res, reservation);
       if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
-      reservation.release();
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      handleStudyErrorResponse(res, reservation, requestAbort, err);
+    } finally {
+      requestAbort.cleanup();
     }
   });
 
@@ -297,6 +356,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     const reservation = await reserveStudyQuotaOrRespond(req, res, 'solve');
     if (!reservation) return;
 
+    const requestAbort = trackClientAbort(res);
     try {
       const data = await handlers.solveQuestion(
         topic,
@@ -304,8 +364,13 @@ export async function createApp(options: CreateAppOptions = {}) {
         language,
         learningMode,
         historyResult.data,
-        authUser?.uid
+        authUser?.uid,
+        { abortSignal: requestAbort.signal }
       );
+      if (requestAbort.isAborted()) {
+        handleAbortedStudyRequest(res, reservation);
+        return;
+      }
       if (!data.isReadable) {
         reservation.release();
         res.status(422).json({
@@ -319,9 +384,9 @@ export async function createApp(options: CreateAppOptions = {}) {
       if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
-      reservation.release();
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      handleStudyErrorResponse(res, reservation, requestAbort, err);
+    } finally {
+      requestAbort.cleanup();
     }
   });
 
@@ -345,21 +410,27 @@ export async function createApp(options: CreateAppOptions = {}) {
     if (!reservation) return;
 
     const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
+    const requestAbort = trackClientAbort(res);
     try {
       const data = await handlers.generateSmartNotes(
         parsed.topic,
         parsed.language,
         parsed.learningMode,
         historyResult.data,
-        uid
+        uid,
+        { abortSignal: requestAbort.signal }
       );
+      if (requestAbort.isAborted()) {
+        handleAbortedStudyRequest(res, reservation);
+        return;
+      }
       const quota = await commitStudyQuotaOrRespond(res, reservation);
       if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
-      reservation.release();
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      handleStudyErrorResponse(res, reservation, requestAbort, err);
+    } finally {
+      requestAbort.cleanup();
     }
   });
 
@@ -382,20 +453,28 @@ export async function createApp(options: CreateAppOptions = {}) {
     const reservation = await reserveStudyQuotaOrRespond(req, res, 'quiz');
     if (!reservation) return;
 
+    const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
+    const requestAbort = trackClientAbort(res);
     try {
       const data = await handlers.generateQuiz(
         parsed.topic,
         parsed.language,
         parsed.learningMode,
-        historyResult.data
+        historyResult.data,
+        { abortSignal: requestAbort.signal },
+        uid
       );
+      if (requestAbort.isAborted()) {
+        handleAbortedStudyRequest(res, reservation);
+        return;
+      }
       const quota = await commitStudyQuotaOrRespond(res, reservation);
       if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
-      reservation.release();
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      handleStudyErrorResponse(res, reservation, requestAbort, err);
+    } finally {
+      requestAbort.cleanup();
     }
   });
 
@@ -410,18 +489,26 @@ export async function createApp(options: CreateAppOptions = {}) {
     if (!reservation) return;
 
     const uid = (req as AuthenticatedStudyRequest).authUser?.uid;
+    const requestAbort = trackClientAbort(res);
     try {
-      const data = await handlers.generateAdaptiveQuestion({
-        ...parsed.data,
-        userId: uid,
-      });
+      const data = await handlers.generateAdaptiveQuestion(
+        {
+          ...parsed.data,
+          userId: uid,
+        },
+        { abortSignal: requestAbort.signal }
+      );
+      if (requestAbort.isAborted()) {
+        handleAbortedStudyRequest(res, reservation);
+        return;
+      }
       const quota = await commitStudyQuotaOrRespond(res, reservation);
       if (!quota) return;
       res.json({ ...data, quota });
     } catch (err: unknown) {
-      reservation.release();
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      handleStudyErrorResponse(res, reservation, requestAbort, err);
+    } finally {
+      requestAbort.cleanup();
     }
   });
 
@@ -444,19 +531,26 @@ export async function createApp(options: CreateAppOptions = {}) {
     const reservation = await reserveStudyQuotaOrRespond(req, res, 'chat');
     if (!reservation) return;
 
+    const requestAbort = trackClientAbort(res);
     try {
       const reply = await handlers.generateChatReply(
         parsed.data.messages,
         parsed.data.language,
-        parsed.data.learningMode
+        parsed.data.learningMode,
+        { abortSignal: requestAbort.signal },
+        authUser?.uid
       );
+      if (requestAbort.isAborted()) {
+        handleAbortedStudyRequest(res, reservation);
+        return;
+      }
       const quota = await commitStudyQuotaOrRespond(res, reservation);
       if (!quota) return;
       res.json({ reply, quota });
     } catch (err: unknown) {
-      reservation.release();
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      handleStudyErrorResponse(res, reservation, requestAbort, err);
+    } finally {
+      requestAbort.cleanup();
     }
   });
 

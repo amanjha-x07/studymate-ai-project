@@ -18,10 +18,8 @@ import {
 } from './lib/adaptiveEngine';
 import {
   clearPendingGoogleRedirectSnapshot,
-  isEmbeddedIframe,
   loadPendingGoogleRedirectSnapshot,
   type PendingGoogleRedirectSnapshot,
-  savePendingGoogleRedirectSnapshot,
 } from './lib/googleAuthRedirect';
 import { classifyAuthTransition, clearTransientUserState } from './lib/sessionCleanup';
 import {
@@ -64,6 +62,7 @@ import {
   getApiJson,
   isAuthRequiredError,
   isQuotaLimitError,
+  isRequestCancelledError,
   postApiJson,
 } from './utils/networkError';
 import {
@@ -360,8 +359,17 @@ function StudyWorkspace({
   );
   const lastRetryRef = useRef<PendingRetryAction | null>(null);
   const activeConversationNonceRef = useRef<number>(0);
+  const activeTurnAbortControllerRef = useRef<AbortController | null>(null);
+  const userCancelledTurnRef = useRef<boolean>(false);
   const submitLockRef = useRef<boolean>(false);
   const clientMsgCounterRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      activeTurnAbortControllerRef.current?.abort();
+      activeTurnAbortControllerRef.current = null;
+    };
+  }, []);
 
   const nextClientMsgId = useCallback((prefix: 'user' | 'assistant') => {
     clientMsgCounterRef.current += 1;
@@ -451,6 +459,9 @@ function StudyWorkspace({
   useEffect(() => {
     if (!deletionBlocking) return;
     activeConversationNonceRef.current += 1;
+    userCancelledTurnRef.current = false;
+    activeTurnAbortControllerRef.current?.abort();
+    activeTurnAbortControllerRef.current = null;
     submitLockRef.current = false;
     pendingGuestMigrationRef.current = null;
     lastRetryRef.current = null;
@@ -477,6 +488,9 @@ function StudyWorkspace({
 
     if (transition === 'reset') {
       activeConversationNonceRef.current += 1;
+      userCancelledTurnRef.current = false;
+      activeTurnAbortControllerRef.current?.abort();
+      activeTurnAbortControllerRef.current = null;
       submitLockRef.current = false;
       pendingGuestMigrationRef.current = null;
       lastRetryRef.current = null;
@@ -709,8 +723,14 @@ function StudyWorkspace({
       }
 
       const turnNonce = activeConversationNonceRef.current;
+      activeTurnAbortControllerRef.current?.abort();
+      const turnAbortController = new AbortController();
+      activeTurnAbortControllerRef.current = turnAbortController;
+      userCancelledTurnRef.current = false;
+
       const isTurnAborted = () =>
         activeConversationNonceRef.current !== turnNonce ||
+        turnAbortController.signal.aborted ||
         deletionBlocking ||
         Boolean(user && isAccountWriteBlocked(user.uid));
 
@@ -731,7 +751,8 @@ function StudyWorkspace({
               language,
               learningMode,
             },
-            'Unable to send message right now'
+            'Unable to send message right now',
+            { signal: turnAbortController.signal }
           );
 
           if (isTurnAborted()) {
@@ -777,7 +798,8 @@ function StudyWorkspace({
                     }
                   : {}),
               },
-              'Unable to solve this question'
+              'Unable to solve this question',
+              { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
               return;
@@ -810,7 +832,8 @@ function StudyWorkspace({
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
               },
-              'Unable to load explanation'
+              'Unable to load explanation',
+              { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
               return;
@@ -840,7 +863,8 @@ function StudyWorkspace({
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
               },
-              'Unable to generate smart notes'
+              'Unable to generate smart notes',
+              { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
               return;
@@ -870,7 +894,8 @@ function StudyWorkspace({
                   ? { conversationHistory: priorTurnHistory }
                   : {}),
               },
-              'Unable to generate practice quiz'
+              'Unable to generate practice quiz',
+              { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
               return;
@@ -939,7 +964,16 @@ function StudyWorkspace({
           }
         }
       } catch (err: unknown) {
-        if (isTurnAborted()) {
+        if (isRequestCancelledError(err) || turnAbortController.signal.aborted || isTurnAborted()) {
+          if (
+            userCancelledTurnRef.current &&
+            activeConversationNonceRef.current === turnNonce &&
+            !deletionBlocking
+          ) {
+            setRequestError(
+              'Request cancelled. You can edit your message or click Retry to try again.'
+            );
+          }
           return;
         }
         if (isQuotaLimitError(err) && err.quota) {
@@ -956,6 +990,9 @@ function StudyWorkspace({
           )
         );
       } finally {
+        if (activeTurnAbortControllerRef.current === turnAbortController) {
+          activeTurnAbortControllerRef.current = null;
+        }
         if (activeConversationNonceRef.current === turnNonce) {
           setIsSending(false);
           submitLockRef.current = false;
@@ -964,6 +1001,16 @@ function StudyWorkspace({
     },
     [language, learningMode, user, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
   );
+
+  const handleCancelTurn = useCallback(() => {
+    if (!activeTurnAbortControllerRef.current && !isSending) return;
+    userCancelledTurnRef.current = true;
+    activeTurnAbortControllerRef.current?.abort();
+    activeTurnAbortControllerRef.current = null;
+    submitLockRef.current = false;
+    setIsSending(false);
+    setRequestError('Request cancelled. You can edit your message or click Retry to try again.');
+  }, [isSending]);
 
   const submitPrompt = useCallback(
     async (
@@ -978,128 +1025,160 @@ function StudyWorkspace({
       if (!trimmed && !image) return;
 
       if (!authReady) return;
-      if (!user || (!isGuest && !isGoogleUser && !image)) {
-        const guestStarted = await ensureGuestSession();
-        if (!guestStarted) {
-          setComposerError('Unable to start your session. Please check your connection or sign in with Google.');
+      submitLockRef.current = true;
+      let handoffToExecute = false;
+
+      try {
+        if (!user || (!isGuest && !isGoogleUser && !image)) {
+          const guestStarted = await ensureGuestSession();
+          if (!guestStarted) {
+            setComposerError('Unable to start your session. Please check your connection or sign in with Google.');
+            setAuthModalMode('signin');
+            setAuthModalOpen(true);
+            return;
+          }
+        }
+
+        if (image && !isGoogleUser) {
+          setComposerError(
+            'Image solving requires Google Sign-In. Sign in with Google to upload photos, or type your question in Guest Mode.'
+          );
           setAuthModalMode('signin');
           setAuthModalOpen(true);
           return;
         }
-      }
 
-      if (image && !isGoogleUser) {
-        setComposerError(
-          'Image solving requires Google Sign-In. Sign in with Google to upload photos, or type your question in Guest Mode.'
-        );
-        setAuthModalMode('signin');
-        setAuthModalOpen(true);
-        return;
-      }
+        const resolvedFeature =
+          explicitFeature ??
+          detectStudyIntent({
+            text: trimmed,
+            hasImage: Boolean(image),
+            learningMode,
+            hasConversationHistory: messages.length > 0,
+            modeOverride,
+          });
 
-      const resolvedFeature =
-        explicitFeature ??
-        detectStudyIntent({
-          text: trimmed,
+        const validation = validateClientStudySubmission({
+          feature: resolvedFeature,
+          rawText: trimmed,
           hasImage: Boolean(image),
+          language,
           learningMode,
-          hasConversationHistory: messages.length > 0,
           modeOverride,
         });
 
-      const validation = validateClientStudySubmission({
-        feature: resolvedFeature,
-        rawText: trimmed,
-        hasImage: Boolean(image),
-        language,
-        learningMode,
-        modeOverride,
-      });
+        if (!validation.ok) {
+          setComposerError(validation.error);
+          return;
+        }
 
-      if (!validation.ok) {
-        setComposerError(validation.error);
-        return;
-      }
+        const turnNonce = activeConversationNonceRef.current;
 
-      submitLockRef.current = true;
-      const turnNonce = activeConversationNonceRef.current;
+        // Clear composer only after input, language, and mode pass validation
+        const usedComposerMode: ComposerMode = explicitFeature ?? modeOverride;
+        setInputText('');
+        setAttachedImage(undefined);
+        setModeOverride('auto');
+        setRequestError(null);
+        setComposerError(null);
 
-      // Clear composer only after input, language, and mode pass validation
-      const usedComposerMode: ComposerMode = explicitFeature ?? modeOverride;
-      setInputText('');
-      setAttachedImage(undefined);
-      setModeOverride('auto');
-      setRequestError(null);
-      setComposerError(null);
+        if (resolvedFeature === 'practice') {
+          const cleanTopic =
+            validation.topic ||
+            toShortStudyTopic(lastTopicContext) ||
+            'Quadratic Equations';
+          setPracticeTopic(cleanTopic);
+          setPracticeTopicDraft(cleanTopic);
+          setPracticeTopicError(null);
+          return;
+        }
 
-      if (resolvedFeature === 'practice') {
-        const cleanTopic =
-          validation.topic ||
-          toShortStudyTopic(lastTopicContext) ||
-          'Quadratic Equations';
-        setPracticeTopic(cleanTopic);
-        setPracticeTopicDraft(cleanTopic);
-        setPracticeTopicError(null);
-        submitLockRef.current = false;
-        return;
-      }
+        // Ensure we are in conversation view
+        setPracticeTopic(null);
 
-      // Ensure we are in conversation view
-      setPracticeTopic(null);
+        const cleanTopic = validation.topic;
+        if (cleanTopic) {
+          setLastTopicContext(toShortStudyTopic(cleanTopic));
+        }
 
-      const cleanTopic = validation.topic;
-      if (cleanTopic) {
-        setLastTopicContext(toShortStudyTopic(cleanTopic));
-      }
-
-      const userUiMessage: ChatMessage = {
-        id: nextClientMsgId('user'),
-        role: 'user',
-        text: trimmed,
-        imagePreviewUrl: image?.previewUrl,
-        imageName: image?.name,
-        imageAttachment: image,
-        hasImage: Boolean(image),
-        composerMode: usedComposerMode,
-        featureKind: resolvedFeature,
-        timestamp: Date.now(),
-      };
-
-      const nextApiHistory: ChatApiMessage[] = [
-        ...chatApiHistory,
-        {
+        const userUiMessage: ChatMessage = {
+          id: nextClientMsgId('user'),
           role: 'user',
-          text: trimmed || '[Image Question]',
-          ...(image ? { image: { mimeType: image.mimeType, data: image.data } } : {}),
-        },
-      ];
+          text: trimmed,
+          imagePreviewUrl: image?.previewUrl,
+          imageName: image?.name,
+          imageAttachment: image,
+          hasImage: Boolean(image),
+          composerMode: usedComposerMode,
+          featureKind: resolvedFeature,
+          timestamp: Date.now(),
+        };
 
-      const prevCount = messages.length;
-      setMessages((prev) => [...prev, userUiMessage]);
-      setChatApiHistory(nextApiHistory);
+        const nextApiHistory: ChatApiMessage[] = [
+          ...chatApiHistory,
+          {
+            role: 'user',
+            text: trimmed || '[Image Question]',
+            ...(image ? { image: { mimeType: image.mimeType, data: image.data } } : {}),
+          },
+        ];
 
-      let targetChatId = activeChatId;
-      const persistedTotalSoFar = targetChatId
-        ? (savedChats.find((c) => c.id === targetChatId)?.messageCount ?? prevCount)
-        : prevCount;
-      let countAfterUser = persistedTotalSoFar + 1;
+        const prevCount = messages.length;
+        setMessages((prev) => [...prev, userUiMessage]);
+        setChatApiHistory(nextApiHistory);
 
-      if (
-        user &&
-        isGoogleUser &&
-        profileReady &&
-        !deletionBlocking &&
-        !isAccountWriteBlocked(user.uid)
-      ) {
-        try {
-          if (!targetChatId) {
-            const created = await createChatWithMessages({
-              uid: user.uid,
-              title: deriveChatTitleFromInput(trimmed, image?.name),
-              language,
-              learningMode,
-              messages: [
-                {
+        let targetChatId = activeChatId;
+        const persistedTotalSoFar = targetChatId
+          ? (savedChats.find((c) => c.id === targetChatId)?.messageCount ?? prevCount)
+          : prevCount;
+        let countAfterUser = persistedTotalSoFar + 1;
+
+        if (
+          user &&
+          isGoogleUser &&
+          profileReady &&
+          !deletionBlocking &&
+          !isAccountWriteBlocked(user.uid)
+        ) {
+          try {
+            if (!targetChatId) {
+              const created = await createChatWithMessages({
+                uid: user.uid,
+                title: deriveChatTitleFromInput(trimmed, image?.name),
+                language,
+                learningMode,
+                messages: [
+                  {
+                    role: 'user',
+                    text: trimmed || '[Image Question]',
+                    hasImage: Boolean(image),
+                    imageName: image?.name,
+                    featureKind: resolvedFeature,
+                    composerMode: usedComposerMode,
+                  },
+                ],
+              });
+              targetChatId = created.chatId;
+              countAfterUser = 1;
+              if (activeConversationNonceRef.current === turnNonce) {
+                setActiveChatId(targetChatId);
+                const savedUserMsgId = created.messageIds[0];
+                if (savedUserMsgId) {
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === userUiMessage.id ? { ...m, firestoreId: savedUserMsgId } : m
+                    )
+                  );
+                }
+              }
+            } else {
+              const savedUserMsgId = await appendMessageToChat({
+                uid: user.uid,
+                chatId: targetChatId,
+                language,
+                learningMode,
+                nextMessageCount: countAfterUser,
+                message: {
                   role: 'user',
                   text: trimmed || '[Image Question]',
                   hasImage: Boolean(image),
@@ -1107,14 +1186,8 @@ function StudyWorkspace({
                   featureKind: resolvedFeature,
                   composerMode: usedComposerMode,
                 },
-              ],
-            });
-            targetChatId = created.chatId;
-            countAfterUser = 1;
-            if (activeConversationNonceRef.current === turnNonce) {
-              setActiveChatId(targetChatId);
-              const savedUserMsgId = created.messageIds[0];
-              if (savedUserMsgId) {
+              });
+              if (activeConversationNonceRef.current === turnNonce) {
                 setMessages((prev) =>
                   prev.map((m) =>
                     m.id === userUiMessage.id ? { ...m, firestoreId: savedUserMsgId } : m
@@ -1122,47 +1195,29 @@ function StudyWorkspace({
                 );
               }
             }
-          } else {
-            const savedUserMsgId = await appendMessageToChat({
-              uid: user.uid,
-              chatId: targetChatId,
-              language,
-              learningMode,
-              nextMessageCount: countAfterUser,
-              message: {
-                role: 'user',
-                text: trimmed || '[Image Question]',
-                hasImage: Boolean(image),
-                imageName: image?.name,
-                featureKind: resolvedFeature,
-                composerMode: usedComposerMode,
-              },
-            });
-            if (activeConversationNonceRef.current === turnNonce) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === userUiMessage.id ? { ...m, firestoreId: savedUserMsgId } : m
-                )
-              );
-            }
+          } catch (persistErr) {
+            console.error('Failed to persist user message:', getSafeErrorLogInfo(persistErr));
           }
-        } catch (persistErr) {
-          console.error('Failed to persist user message:', getSafeErrorLogInfo(persistErr));
+        }
+
+        if (activeConversationNonceRef.current !== turnNonce) {
+          return;
+        }
+
+        handoffToExecute = true;
+        void executeStudyTurn({
+          text: trimmed,
+          image,
+          feature: resolvedFeature,
+          apiHistorySnapshot: nextApiHistory,
+          persistedChatId: targetChatId,
+          savedCountBeforeAssistant: countAfterUser,
+        });
+      } finally {
+        if (!handoffToExecute) {
+          submitLockRef.current = false;
         }
       }
-
-      if (activeConversationNonceRef.current !== turnNonce) {
-        return;
-      }
-
-      void executeStudyTurn({
-        text: trimmed,
-        image,
-        feature: resolvedFeature,
-        apiHistorySnapshot: nextApiHistory,
-        persistedChatId: targetChatId,
-        savedCountBeforeAssistant: countAfterUser,
-      });
     },
     [
       isSending,
@@ -1198,147 +1253,155 @@ function StudyWorkspace({
       if (!authReady) {
         return 'Checking your session. Please try again in a moment.';
       }
-      if (!user) {
-        const guestStarted = await ensureGuestSession();
-        if (!guestStarted) {
+      submitLockRef.current = true;
+      let handoffToExecute = false;
+
+      try {
+        if (!user) {
+          const guestStarted = await ensureGuestSession();
+          if (!guestStarted) {
+            setAuthModalMode('signin');
+            setAuthModalOpen(true);
+            return 'Unable to start your session. Please check your connection or sign in with Google.';
+          }
+        }
+
+        const prepared = prepareMessageEditTurn({
+          messages,
+          chatApiHistory,
+          messageId,
+          editedRawText,
+          language,
+          learningMode,
+        });
+
+        if (!prepared.ok) {
+          return prepared.error;
+        }
+
+        if (prepared.image && !isGoogleUser) {
           setAuthModalMode('signin');
           setAuthModalOpen(true);
-          return 'Unable to start your session. Please check your connection or sign in with Google.';
+          return 'Image solving requires Google Sign-In. Please sign in with Google to edit image prompts.';
         }
-      }
 
-      const prepared = prepareMessageEditTurn({
-        messages,
-        chatApiHistory,
-        messageId,
-        editedRawText,
-        language,
-        learningMode,
-      });
+        const turnNonce = activeConversationNonceRef.current;
 
-      if (!prepared.ok) {
-        return prepared.error;
-      }
+        setRequestError(null);
+        setComposerError(null);
 
-      if (prepared.image && !isGoogleUser) {
-        setAuthModalMode('signin');
-        setAuthModalOpen(true);
-        return 'Image solving requires Google Sign-In. Please sign in with Google to edit image prompts.';
-      }
+        if (prepared.cleanTopic) {
+          setLastTopicContext(toShortStudyTopic(prepared.cleanTopic));
+        }
 
-      submitLockRef.current = true;
-      const turnNonce = activeConversationNonceRef.current;
+        setMessages(prepared.nextMessages);
+        setChatApiHistory(prepared.nextApiHistory);
 
-      setRequestError(null);
-      setComposerError(null);
+        let targetChatId = activeChatId;
+        const persistedTotalBeforeEdit = targetChatId
+          ? (savedChats.find((c) => c.id === targetChatId)?.messageCount ?? prepared.editedIndex)
+          : prepared.editedIndex;
+        const countAfterEdit = targetChatId
+          ? persistedTotalBeforeEdit + 1
+          : prepared.editedIndex + 1;
 
-      if (prepared.cleanTopic) {
-        setLastTopicContext(toShortStudyTopic(prepared.cleanTopic));
-      }
-
-      setMessages(prepared.nextMessages);
-      setChatApiHistory(prepared.nextApiHistory);
-
-      let targetChatId = activeChatId;
-      const persistedTotalBeforeEdit = targetChatId
-        ? (savedChats.find((c) => c.id === targetChatId)?.messageCount ?? prepared.editedIndex)
-        : prepared.editedIndex;
-      const countAfterEdit = targetChatId
-        ? persistedTotalBeforeEdit + 1
-        : prepared.editedIndex + 1;
-
-      if (
-        user &&
-        isGoogleUser &&
-        profileReady &&
-        !deletionBlocking &&
-        !isAccountWriteBlocked(user.uid)
-      ) {
-        try {
-          if (targetChatId) {
-            const newFirestoreMsgId = await replaceUserMessageAndTruncateInChat({
-              uid: user.uid,
-              chatId: targetChatId,
-              language,
-              learningMode,
-              editedIndex: prepared.editedIndex,
-              replacedMessageIds: prepared.replacedFirestoreIds,
-              editedMessage: {
-                text: prepared.updatedUserMessage.text || '[Image Question]',
-                hasImage: Boolean(prepared.updatedUserMessage.hasImage),
-                imageName: prepared.updatedUserMessage.imageName,
-                featureKind: prepared.updatedUserMessage.featureKind,
-                composerMode: prepared.updatedUserMessage.composerMode,
-              },
-            });
-            if (activeConversationNonceRef.current === turnNonce) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === prepared.updatedUserMessage.id
-                    ? { ...m, firestoreId: newFirestoreMsgId }
-                    : m
-                )
-              );
+        if (
+          user &&
+          isGoogleUser &&
+          profileReady &&
+          !deletionBlocking &&
+          !isAccountWriteBlocked(user.uid)
+        ) {
+          try {
+            if (targetChatId) {
+              const newFirestoreMsgId = await replaceUserMessageAndTruncateInChat({
+                uid: user.uid,
+                chatId: targetChatId,
+                language,
+                learningMode,
+                editedIndex: prepared.editedIndex,
+                replacedMessageIds: prepared.replacedFirestoreIds,
+                editedMessage: {
+                  text: prepared.updatedUserMessage.text || '[Image Question]',
+                  hasImage: Boolean(prepared.updatedUserMessage.hasImage),
+                  imageName: prepared.updatedUserMessage.imageName,
+                  featureKind: prepared.updatedUserMessage.featureKind,
+                  composerMode: prepared.updatedUserMessage.composerMode,
+                },
+              });
+              if (activeConversationNonceRef.current === turnNonce) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === prepared.updatedUserMessage.id
+                      ? { ...m, firestoreId: newFirestoreMsgId }
+                      : m
+                  )
+                );
+              }
+            } else {
+              const created = await createChatWithMessages({
+                uid: user.uid,
+                title: deriveChatTitleFromInput(
+                  prepared.updatedUserMessage.text,
+                  prepared.updatedUserMessage.imageName
+                ),
+                language,
+                learningMode,
+                messages: prepared.nextMessages.map((m) => ({
+                  role: m.role,
+                  text: m.text || (m.hasImage ? '[Image Question]' : 'Message'),
+                  hasImage: Boolean(m.hasImage),
+                  imageName: m.imageName,
+                  featureKind: m.featureKind,
+                  composerMode: m.composerMode,
+                })),
+              });
+              targetChatId = created.chatId;
+              if (activeConversationNonceRef.current === turnNonce) {
+                setActiveChatId(targetChatId);
+                setMessages((prev) =>
+                  prev.map((m, idx) =>
+                    created.messageIds[idx] ? { ...m, firestoreId: created.messageIds[idx] } : m
+                  )
+                );
+              }
             }
-          } else {
-            const created = await createChatWithMessages({
-              uid: user.uid,
-              title: deriveChatTitleFromInput(
-                prepared.updatedUserMessage.text,
-                prepared.updatedUserMessage.imageName
-              ),
-              language,
-              learningMode,
-              messages: prepared.nextMessages.map((m) => ({
-                role: m.role,
-                text: m.text || (m.hasImage ? '[Image Question]' : 'Message'),
-                hasImage: Boolean(m.hasImage),
-                imageName: m.imageName,
-                featureKind: m.featureKind,
-                composerMode: m.composerMode,
-              })),
-            });
-            targetChatId = created.chatId;
-            if (activeConversationNonceRef.current === turnNonce) {
-              setActiveChatId(targetChatId);
-              setMessages((prev) =>
-                prev.map((m, idx) =>
-                  created.messageIds[idx] ? { ...m, firestoreId: created.messageIds[idx] } : m
-                )
-              );
-            }
+          } catch (persistErr) {
+            console.error('Failed to persist edited message:', getSafeErrorLogInfo(persistErr));
           }
-        } catch (persistErr) {
-          console.error('Failed to persist edited message:', getSafeErrorLogInfo(persistErr));
+        }
+
+        if (activeConversationNonceRef.current !== turnNonce) {
+          return null;
+        }
+
+        if (prepared.resolvedFeature === 'practice') {
+          const cleanTopic =
+            prepared.cleanTopic ||
+            toShortStudyTopic(lastTopicContext) ||
+            'Quadratic Equations';
+          setPracticeTopic(cleanTopic);
+          setPracticeTopicDraft(cleanTopic);
+          setPracticeTopicError(null);
+          return null;
+        }
+
+        handoffToExecute = true;
+        void executeStudyTurn({
+          text: prepared.updatedUserMessage.text,
+          image: prepared.image,
+          feature: prepared.resolvedFeature,
+          apiHistorySnapshot: prepared.nextApiHistory,
+          persistedChatId: targetChatId,
+          savedCountBeforeAssistant: countAfterEdit,
+        });
+
+        return null;
+      } finally {
+        if (!handoffToExecute) {
+          submitLockRef.current = false;
         }
       }
-
-      if (activeConversationNonceRef.current !== turnNonce) {
-        return null;
-      }
-
-      if (prepared.resolvedFeature === 'practice') {
-        const cleanTopic =
-          prepared.cleanTopic ||
-          toShortStudyTopic(lastTopicContext) ||
-          'Quadratic Equations';
-        setPracticeTopic(cleanTopic);
-        setPracticeTopicDraft(cleanTopic);
-        setPracticeTopicError(null);
-        submitLockRef.current = false;
-        return null;
-      }
-
-      void executeStudyTurn({
-        text: prepared.updatedUserMessage.text,
-        image: prepared.image,
-        feature: prepared.resolvedFeature,
-        apiHistorySnapshot: prepared.nextApiHistory,
-        persistedChatId: targetChatId,
-        savedCountBeforeAssistant: countAfterEdit,
-      });
-
-      return null;
     },
     [
       isSending,
@@ -1362,6 +1425,9 @@ function StudyWorkspace({
 
   const handleNewChat = useCallback(() => {
     activeConversationNonceRef.current += 1;
+    userCancelledTurnRef.current = false;
+    activeTurnAbortControllerRef.current?.abort();
+    activeTurnAbortControllerRef.current = null;
     submitLockRef.current = false;
     setActiveChatId(null);
     setMessages([]);
@@ -1384,6 +1450,9 @@ function StudyWorkspace({
       if (!user || !isGoogleUser || deletionBlocking || isAccountWriteBlocked(user.uid)) return;
       const selectionNonce = activeConversationNonceRef.current + 1;
       activeConversationNonceRef.current = selectionNonce;
+      userCancelledTurnRef.current = false;
+      activeTurnAbortControllerRef.current?.abort();
+      activeTurnAbortControllerRef.current = null;
       submitLockRef.current = false;
       setLoadingSavedChat(true);
       setIsSending(false);
@@ -1481,7 +1550,7 @@ function StudyWorkspace({
   );
 
   const handleContinueWithGoogle = useCallback(async () => {
-    if (deletionBlocking) return;
+    if (deletionBlocking || authBusy) return;
     if (isGuest) {
       pendingGuestMigrationRef.current = {
         messages: messages.slice(),
@@ -1493,46 +1562,23 @@ function StudyWorkspace({
       pendingGuestMigrationRef.current = null;
     }
 
-    if (!isEmbeddedIframe()) {
-      savePendingGoogleRedirectSnapshot({
-        sourceUid: user?.uid ?? null,
-        wasGuest: isGuest,
-        language,
-        learningMode,
-        modeOverride,
-        lastTopicContext,
-        practiceTopic,
-        practiceTopicDraft,
-        messages,
-        chatApiHistory,
-        masteryRecords,
-      });
-    }
-
     const ok = await signInWithGoogle(language, learningMode);
     if (ok) {
-      if (isEmbeddedIframe()) {
-        setAccountDeletedNotice(false);
-        setComposerError(null);
-        setAuthModalOpen(false);
-      }
+      setAccountDeletedNotice(false);
+      setComposerError(null);
+      setAuthModalOpen(false);
     } else {
       pendingGuestMigrationRef.current = null;
       clearPendingGoogleRedirectSnapshot();
     }
   }, [
     deletionBlocking,
+    authBusy,
     isGuest,
-    user?.uid,
     messages,
     masteryRecords,
     language,
     learningMode,
-    modeOverride,
-    lastTopicContext,
-    practiceTopic,
-    practiceTopicDraft,
-    chatApiHistory,
     signInWithGoogle,
   ]);
 
@@ -1550,6 +1596,9 @@ function StudyWorkspace({
 
   const handleDeleteAccount = useCallback(async () => {
     activeConversationNonceRef.current += 1;
+    userCancelledTurnRef.current = false;
+    activeTurnAbortControllerRef.current?.abort();
+    activeTurnAbortControllerRef.current = null;
     submitLockRef.current = false;
     pendingGuestMigrationRef.current = null;
     lastRetryRef.current = null;
@@ -1770,6 +1819,7 @@ function StudyWorkspace({
               sendingFeature={sendingFeature}
               isLoadingChat={loadingSavedChat}
               error={requestError}
+              onCancelTurn={handleCancelTurn}
               onRetryLast={() => {
                 if (submitLockRef.current || isSending || deletionBlocking) return;
                 if (lastRetryRef.current) {

@@ -6,6 +6,7 @@ import { createInitialConceptPerformance } from './adaptiveEngine.ts';
 import {
   clearPendingGoogleRedirectSnapshot,
   isEmbeddedIframe,
+  isMissingInitialStateError,
   loadPendingGoogleRedirectSnapshot,
   PENDING_GOOGLE_REDIRECT_STORAGE_KEY,
   PENDING_GOOGLE_REDIRECT_TTL_MS,
@@ -320,32 +321,67 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: 'resolveGoogleRedirectOutcome surfaces auth/unauthorized-domain and cancellation errors',
+    name: 'resolveGoogleRedirectOutcome surfaces auth/unauthorized-domain, cancellation, and missing-initial-state errors and clears snapshot',
     run: async () => {
-      for (const code of ['auth/unauthorized-domain', 'auth/redirect-cancelled-by-user']) {
+      for (const errObj of [
+        { code: 'auth/unauthorized-domain' },
+        { code: 'auth/redirect-cancelled-by-user' },
+        { code: 'auth/missing-initial-state' },
+        new Error(
+          'Unable to process request due to missing initial state. This may happen if browser sessionStorage is inaccessible or accidentally cleared.'
+        ),
+      ]) {
+        const storage = createMemoryStorage();
+        savePendingGoogleRedirectSnapshot(
+          {
+            sourceUid: 'anon-1',
+            wasGuest: true,
+            language: 'auto',
+            learningMode: 'new',
+            modeOverride: 'auto',
+            lastTopicContext: '',
+            practiceTopic: null,
+            practiceTopicDraft: '',
+            messages: [],
+            chatApiHistory: [],
+            masteryRecords: [],
+          },
+          storage
+        );
+        let fallbackCalled = false;
         const outcome = await resolveGoogleRedirectOutcome({
           getRedirectResult: async () => {
-            throw { code };
+            throw errObj;
           },
           getCredentialFromError: () => null,
           signInWithCredential: async () => {
             throw new Error('unexpected');
           },
           fallbackSignInWithRedirect: async () => {
-            throw new Error('unexpected');
+            fallbackCalled = true;
           },
           refreshIdToken: async () => undefined,
-          storage: createMemoryStorage(),
+          storage,
         });
+        assert.equal(fallbackCalled, false);
         assert.equal(outcome.status, 'error');
-        if (outcome.status === 'error') {
-          assert.equal((outcome.error as { code: string }).code, code);
-        }
+        assert.equal(loadPendingGoogleRedirectSnapshot(storage), null);
       }
+
+      assert.equal(isMissingInitialStateError({ code: 'auth/missing-initial-state' }), true);
+      assert.equal(
+        isMissingInitialStateError(
+          new Error(
+            'Unable to process request due to missing initial state. This may happen if browser sessionStorage is inaccessible or accidentally cleared.'
+          )
+        ),
+        true
+      );
+      assert.equal(isMissingInitialStateError({ code: 'auth/popup-blocked' }), false);
     },
   },
   {
-    name: 'source integration check verifies redirect-first auth in AuthContext, AuthModal, and App without popup in top-level flow',
+    name: 'source integration check verifies popup-first Google auth, dedupe guard, and safe error handling',
     run: () => {
       const authContextSrc = fs.readFileSync(
         path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
@@ -357,30 +393,28 @@ const tests: TestCase[] = [
       );
       const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
-      assert.match(authContextSrc, /linkWithRedirect\(/);
-      assert.match(authContextSrc, /signInWithRedirect\(/);
+      // Primary sign-in/linking uses popup methods directly (not linkWithRedirect)
+      assert.doesNotMatch(authContextSrc, /linkWithRedirect\(/);
+      assert.match(authContextSrc, /linkWithPopup\(/);
+      assert.match(authContextSrc, /signInWithPopup\(/);
+      assert.match(authContextSrc, /signInWithCredential\(/);
       assert.match(authContextSrc, /getRedirectResult\(/);
-      assert.match(authContextSrc, /if \(!isEmbeddedIframe\(\)\)/);
+      assert.match(authContextSrc, /signInInFlightRef/);
+      assert.match(authContextSrc, /isMissingInitialStateError/);
+      assert.match(authContextSrc, /auth\/popup-blocked/);
+      assert.match(authContextSrc, /auth\/popup-closed-by-user/);
       assert.match(authContextSrc, /auth\/unauthorized-domain/);
-      assert.match(authContextSrc, /auth\/redirect-cancelled-by-user/);
 
-      // Ensure signInWithPopup / linkWithPopup only exist after the embedded iframe guard
-      const guardIdx = authContextSrc.indexOf('if (!isEmbeddedIframe())');
-      const popupSignInIdx = authContextSrc.indexOf('signInWithPopup(');
-      const popupLinkIdx = authContextSrc.indexOf('linkWithPopup(');
-      assert.ok(guardIdx > 0 && popupSignInIdx > guardIdx && popupLinkIdx > guardIdx);
-
-      // AuthModal keeps Guest Mode and does not auto-clear redirect errors on open
+      // AuthModal keeps Guest Mode and does not auto-clear errors on open
       assert.match(authModalSrc, /Continue in Guest Mode/);
       assert.doesNotMatch(
         authModalSrc,
         /useEffect\(\(\) => \{\s*if \(isOpen\) \{\s*setMode\(initialMode\);\s*onClearError\(\);/
       );
 
-      // App saves/restores redirect snapshot and surfaces redirectAuthErrorPending
-      assert.match(appSrc, /loadPendingGoogleRedirectSnapshot/);
-      assert.match(appSrc, /savePendingGoogleRedirectSnapshot/);
-      assert.match(appSrc, /clearPendingGoogleRedirectSnapshot/);
+      // App guards duplicate clicks with authBusy and closes modal when popup succeeds
+      assert.match(appSrc, /if \(deletionBlocking \|\| authBusy\) return;/);
+      assert.doesNotMatch(appSrc, /savePendingGoogleRedirectSnapshot/);
       assert.match(appSrc, /redirectAuthErrorPending/);
     },
   },

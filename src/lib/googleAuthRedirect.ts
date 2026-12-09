@@ -259,6 +259,21 @@ export function getFirebaseAuthErrorCode(err: unknown): string {
   return '';
 }
 
+export function isMissingInitialStateError(err: unknown): boolean {
+  const code = getFirebaseAuthErrorCode(err);
+  if (code === 'auth/missing-initial-state') {
+    return true;
+  }
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = String((err as { message?: unknown }).message || '');
+    return /missing initial state|sessionStorage is inaccessible/i.test(msg);
+  }
+  if (typeof err === 'string') {
+    return /missing initial state|sessionStorage is inaccessible/i.test(err);
+  }
+  return false;
+}
+
 export interface RedirectResolutionDeps<TUser = User> {
   getRedirectResult: () => Promise<{ user: TUser } | null>;
   getCredentialFromError: (err: unknown) => AuthCredential | null;
@@ -278,11 +293,13 @@ export type RedirectOutcome<TUser = User> =
 export async function resolveGoogleRedirectOutcome<TUser = User>(
   deps: RedirectResolutionDeps<TUser>
 ): Promise<RedirectOutcome<TUser>> {
+  const storage = deps.storage !== undefined ? deps.storage : getDefaultSessionStorage();
   try {
     const result = await deps.getRedirectResult();
     if (!result || !result.user) {
       return { status: 'none' };
     }
+    clearPendingGoogleRedirectSnapshot(storage);
     await deps.refreshIdToken(result.user);
     return {
       status: 'signed-in',
@@ -296,6 +313,7 @@ export async function resolveGoogleRedirectOutcome<TUser = User>(
       if (credential) {
         try {
           const switched = await deps.signInWithCredential(credential);
+          clearPendingGoogleRedirectSnapshot(storage);
           await deps.refreshIdToken(switched.user);
           return {
             status: 'signed-in',
@@ -303,11 +321,11 @@ export async function resolveGoogleRedirectOutcome<TUser = User>(
             switchedFromGuestLink: true,
           };
         } catch (switchErr: unknown) {
+          clearPendingGoogleRedirectSnapshot(storage);
           return { status: 'error', error: switchErr };
         }
       }
 
-      const storage = deps.storage !== undefined ? deps.storage : getDefaultSessionStorage();
       const snapshot = loadPendingGoogleRedirectSnapshot(storage, deps.nowMs);
       if (!snapshot?.fallbackSignInAttempted) {
         markPendingGoogleRedirectFallbackAttempted(storage, deps.nowMs);
@@ -315,11 +333,13 @@ export async function resolveGoogleRedirectOutcome<TUser = User>(
           await deps.fallbackSignInWithRedirect();
           return { status: 'redirecting' };
         } catch (redirectErr: unknown) {
+          clearPendingGoogleRedirectSnapshot(storage);
           return { status: 'error', error: redirectErr };
         }
       }
     }
 
+    clearPendingGoogleRedirectSnapshot(storage);
     return { status: 'error', error: err };
   }
 }

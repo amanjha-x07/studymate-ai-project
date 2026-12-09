@@ -35,6 +35,7 @@ interface ConversationStreamProps {
   isLoadingChat: boolean;
   error: string | null;
   onRetryLast: () => void;
+  onCancelTurn?: () => void;
   onEditMessage?: (messageId: string, editedText: string) => Promise<string | null> | string | null;
   onTriggerNotes: (topic: string) => void;
   onTriggerQuiz: (topic: string) => void;
@@ -100,6 +101,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   isLoadingChat,
   error,
   onRetryLast,
+  onCancelTurn,
   onEditMessage,
   onTriggerNotes,
   onTriggerQuiz,
@@ -446,6 +448,16 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
             <span className="text-sm font-medium text-slate-600">
               {getSendingLabel(sendingFeature)}
             </span>
+            {onCancelTurn && (
+              <button
+                type="button"
+                onClick={onCancelTurn}
+                className="no-print ml-auto inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Cancel</span>
+              </button>
+            )}
           </div>
         )}
 
