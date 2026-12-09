@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AuthCredential } from 'firebase/auth';
+import type { AuthCredential, User } from 'firebase/auth';
 import { createInitialConceptPerformance } from './adaptiveEngine.ts';
 import {
   clearPendingGoogleRedirectSnapshot,
@@ -13,6 +13,7 @@ import {
   resolveGoogleRedirectOutcome,
   savePendingGoogleRedirectSnapshot,
 } from './googleAuthRedirect.ts';
+import { completeGoogleSignInWithGuard } from '../contexts/AuthContext.tsx';
 import { classifyAuthTransition } from './sessionCleanup.ts';
 
 interface TestCase {
@@ -378,11 +379,93 @@ const tests: TestCase[] = [
         true
       );
       assert.equal(isMissingInitialStateError({ code: 'auth/popup-blocked' }), false);
+
+      // Cold page load with no pending redirect snapshot ignores benign auth/missing-initial-state
+      const benignOutcome = await resolveGoogleRedirectOutcome({
+        getRedirectResult: async () => {
+          throw { code: 'auth/missing-initial-state' };
+        },
+        getCredentialFromError: () => null,
+        signInWithCredential: async () => {
+          throw new Error('unexpected');
+        },
+        refreshIdToken: async () => undefined,
+        storage: createMemoryStorage(),
+      });
+      assert.deepEqual(benignOutcome, { status: 'none' });
     },
   },
   {
-    name: 'source integration check verifies popup-first Google auth, dedupe guard, and safe error handling',
+    name: 'completeGoogleSignInWithGuard rejects anonymous, non-Google, or unverified users instead of silently returning true',
+    run: async () => {
+      const invalidCases = [
+        {
+          label: 'anonymous user',
+          user: {
+            uid: 'anon-still',
+            isAnonymous: true,
+            emailVerified: false,
+            providerData: [] as User['providerData'],
+          },
+        },
+        {
+          label: 'missing google provider',
+          user: {
+            uid: 'non-google-1',
+            isAnonymous: false,
+            emailVerified: true,
+            providerData: [{ providerId: 'password' } as User['providerData'][number]],
+          },
+        },
+        {
+          label: 'unverified email',
+          user: {
+            uid: 'unverified-1',
+            isAnonymous: false,
+            emailVerified: false,
+            providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+          },
+        },
+      ];
+
+      for (const testCase of invalidCases) {
+        let ensureCalled = false;
+        let readyCalled = false;
+        let invalidReason = '';
+        const ok = await completeGoogleSignInWithGuard({
+          resultUser: testCase.user,
+          prefLang: 'en',
+          prefMode: 'new',
+          isDeletionGuardActive: () => false,
+          isUidBlocked: () => false,
+          syncDeletionState: () => {},
+          ensureProfile: async () => {
+            ensureCalled = true;
+          },
+          onProfileReady: () => {
+            readyCalled = true;
+          },
+          onBlocked: () => {
+            throw new Error('should not block');
+          },
+          onInvalidAccount: (reason) => {
+            invalidReason = reason;
+          },
+        });
+        assert.equal(ok, false, `Expected ${testCase.label} to return false`);
+        assert.equal(ensureCalled, false);
+        assert.equal(readyCalled, false);
+        assert.ok(invalidReason.length > 0, `Expected error message for ${testCase.label}`);
+      }
+    },
+  },
+  {
+    name: 'source integration check verifies primary signInWithPopup auth, persistence setup, race guards, and safe error handling',
     run: () => {
+      const firebaseSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/lib/firebase.ts'),
+        'utf8'
+      );
       const authContextSrc = fs.readFileSync(
         path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
         'utf8'
@@ -393,17 +476,27 @@ const tests: TestCase[] = [
       );
       const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
-      // Primary sign-in/linking uses popup methods directly (not linkWithRedirect)
+      // Firebase Auth configures resilient persistence + popupRedirectResolver
+      assert.match(firebaseSrc, /initializeAuth\(/);
+      assert.match(firebaseSrc, /indexedDBLocalPersistence/);
+      assert.match(firebaseSrc, /browserLocalPersistence/);
+      assert.match(firebaseSrc, /browserPopupRedirectResolver/);
+
+      // Primary sign-in uses signInWithPopup directly (no signInWithRedirect, linkWithRedirect, or linkWithPopup conflict)
       assert.doesNotMatch(authContextSrc, /linkWithRedirect\(/);
-      assert.match(authContextSrc, /linkWithPopup\(/);
-      assert.match(authContextSrc, /signInWithPopup\(/);
-      assert.match(authContextSrc, /signInWithCredential\(/);
-      assert.match(authContextSrc, /getRedirectResult\(/);
+      assert.doesNotMatch(authContextSrc, /signInWithRedirect\(/);
+      assert.doesNotMatch(authContextSrc, /linkWithPopup\(/);
+      assert.match(authContextSrc, /signInWithPopup\(auth, googleProvider\)/);
+      assert.match(authContextSrc, /authStateReady/);
+      assert.match(authContextSrc, /reload\(\)/);
       assert.match(authContextSrc, /signInInFlightRef/);
+      assert.match(authContextSrc, /isSigningInRef/);
+      assert.match(authContextSrc, /syncUserProfileOnce/);
       assert.match(authContextSrc, /isMissingInitialStateError/);
       assert.match(authContextSrc, /auth\/popup-blocked/);
       assert.match(authContextSrc, /auth\/popup-closed-by-user/);
       assert.match(authContextSrc, /auth\/unauthorized-domain/);
+      assert.match(authContextSrc, /auth\/operation-not-allowed/);
 
       // AuthModal keeps Guest Mode and does not auto-clear errors on open
       assert.match(authModalSrc, /Continue in Guest Mode/);
@@ -412,8 +505,9 @@ const tests: TestCase[] = [
         /useEffect\(\(\) => \{\s*if \(isOpen\) \{\s*setMode\(initialMode\);\s*onClearError\(\);/
       );
 
-      // App guards duplicate clicks with authBusy and closes modal when popup succeeds
+      // App guards duplicate clicks with authBusy, preserves guest migration during authBusy, and keeps modal open on error
       assert.match(appSrc, /if \(deletionBlocking \|\| authBusy\) return;/);
+      assert.match(appSrc, /if \(!authReady \|\| authBusy\) return;/);
       assert.doesNotMatch(appSrc, /savePendingGoogleRedirectSnapshot/);
       assert.match(appSrc, /redirectAuthErrorPending/);
     },

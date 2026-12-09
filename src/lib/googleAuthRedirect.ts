@@ -278,7 +278,7 @@ export interface RedirectResolutionDeps<TUser = User> {
   getRedirectResult: () => Promise<{ user: TUser } | null>;
   getCredentialFromError: (err: unknown) => AuthCredential | null;
   signInWithCredential: (credential: AuthCredential) => Promise<{ user: TUser }>;
-  fallbackSignInWithRedirect: () => Promise<void>;
+  fallbackSignInWithRedirect?: (() => Promise<void>) | null;
   refreshIdToken: (user: TUser) => Promise<void>;
   storage?: Storage | null;
   nowMs?: number;
@@ -294,6 +294,7 @@ export async function resolveGoogleRedirectOutcome<TUser = User>(
   deps: RedirectResolutionDeps<TUser>
 ): Promise<RedirectOutcome<TUser>> {
   const storage = deps.storage !== undefined ? deps.storage : getDefaultSessionStorage();
+  const pendingSnapshot = loadPendingGoogleRedirectSnapshot(storage, deps.nowMs);
   try {
     const result = await deps.getRedirectResult();
     if (!result || !result.user) {
@@ -326,8 +327,7 @@ export async function resolveGoogleRedirectOutcome<TUser = User>(
         }
       }
 
-      const snapshot = loadPendingGoogleRedirectSnapshot(storage, deps.nowMs);
-      if (!snapshot?.fallbackSignInAttempted) {
+      if (deps.fallbackSignInWithRedirect && !pendingSnapshot?.fallbackSignInAttempted) {
         markPendingGoogleRedirectFallbackAttempted(storage, deps.nowMs);
         try {
           await deps.fallbackSignInWithRedirect();
@@ -340,6 +340,12 @@ export async function resolveGoogleRedirectOutcome<TUser = User>(
     }
 
     clearPendingGoogleRedirectSnapshot(storage);
+    if (
+      !pendingSnapshot &&
+      (isMissingInitialStateError(err) || code === 'auth/web-storage-unsupported')
+    ) {
+      return { status: 'none' };
+    }
     return { status: 'error', error: err };
   }
 }

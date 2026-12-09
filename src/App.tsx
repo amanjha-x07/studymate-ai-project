@@ -405,15 +405,15 @@ function StudyWorkspace({
     return () => window.removeEventListener('keydown', handleKey);
   }, [mobileSidebarOpen]);
 
-  // Clear one-time redirect snapshot once initial auth state settles; if redirect did not
-  // upgrade to a Google user (e.g. cancelled or errored), drop stale guest migration intent.
+  // Clear one-time redirect snapshot once initial auth state settles; if sign-in is not active
+  // and user is not a verified Google user, drop stale redirect migration intent.
   useEffect(() => {
-    if (!authReady) return;
+    if (!authReady || authBusy) return;
     clearPendingGoogleRedirectSnapshot();
     if (!isGoogleUser) {
       pendingGuestMigrationRef.current = null;
     }
-  }, [authReady, isGoogleUser]);
+  }, [authReady, authBusy, isGoogleUser]);
 
   // Surface OAuth redirect errors (such as unauthorized-domain or cancelled sign-in) visibly
   useEffect(() => {
@@ -1551,7 +1551,9 @@ function StudyWorkspace({
 
   const handleContinueWithGoogle = useCallback(async () => {
     if (deletionBlocking || authBusy) return;
-    if (isGuest) {
+    const hasGuestActivity =
+      isGuest || messages.length > 0 || masteryRecords.some((r) => r.attempts > 0);
+    if (!isGoogleUser && hasGuestActivity) {
       pendingGuestMigrationRef.current = {
         messages: messages.slice(),
         masteryRecords: masteryRecords.slice(),
@@ -1570,11 +1572,13 @@ function StudyWorkspace({
     } else {
       pendingGuestMigrationRef.current = null;
       clearPendingGoogleRedirectSnapshot();
+      setAuthModalOpen(true);
     }
   }, [
     deletionBlocking,
     authBusy,
     isGuest,
+    isGoogleUser,
     messages,
     masteryRecords,
     language,
