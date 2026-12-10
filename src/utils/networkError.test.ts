@@ -19,8 +19,10 @@ import {
   isRequestCancelledError,
   isSameOriginStudyApiUrl,
   postApiJson,
+  runWithGuestSessionRecovery,
   type ApiRequestDeps,
 } from './networkError.ts';
+import { classifyAuthTransition } from '../lib/sessionCleanup.ts';
 
 let passed = 0;
 let failed = 0;
@@ -933,6 +935,135 @@ await runTest('external AbortSignal throws RequestCancelledError distinct from t
   );
   assert.ok(sendingMarkup.includes('role="status"'));
   assert.ok(sendingMarkup.includes('>Cancel<'));
+});
+
+await runTest('401 token-refresh auth error throws AuthRequiredError and runWithGuestSessionRecovery performs at most one controlled guest recovery', async () => {
+  // 1. 401 followed by failing getIdToken(true) throws AuthRequiredError (not generic Error)
+  let err401Refresh: unknown;
+  try {
+    await postApiJson(
+      '/api/study/explain',
+      { topic: 'Deadlocks' },
+      FALLBACK,
+      {
+        isOffline: () => false,
+        getCurrentUser: () => ({
+          getIdToken: async (forceRefresh?: boolean) => {
+            if (forceRefresh) {
+              throw Object.assign(new Error('Token revoked'), { code: 'auth/user-token-expired' });
+            }
+            return 'stale-token';
+          },
+        }),
+        fetchImpl: async () =>
+          createMockResponse({
+            status: 401,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'Expired token' }),
+          }),
+      }
+    );
+  } catch (err) {
+    err401Refresh = err;
+  }
+  assert.ok(err401Refresh instanceof AuthRequiredError);
+
+  // 2. Non-image Guest Mode AuthRequiredError recovers once and succeeds without throwing
+  let attempts = 0;
+  let recoveryCalls = 0;
+  const okResult = await runWithGuestSessionRecovery(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new AuthRequiredError('Expired guest token');
+      }
+      return 'recovered-answer';
+    },
+    {
+      requiresGoogleAuth: false,
+      isGoogleUser: false,
+      canAttemptGuestRecovery: true,
+      recoverGuestSession: async () => {
+        recoveryCalls += 1;
+        return true;
+      },
+    }
+  );
+  assert.equal(okResult, 'recovered-answer');
+  assert.equal(attempts, 2);
+  assert.equal(recoveryCalls, 1);
+
+  // 3. Persistent AuthRequiredError does NOT retry indefinitely (strictly 1 recovery attempt)
+  let loopAttempts = 0;
+  let loopRecoveries = 0;
+  await assert.rejects(
+    () =>
+      runWithGuestSessionRecovery(
+        async () => {
+          loopAttempts += 1;
+          throw new AuthRequiredError('Still unauthorized');
+        },
+        {
+          requiresGoogleAuth: false,
+          isGoogleUser: false,
+          canAttemptGuestRecovery: true,
+          recoverGuestSession: async () => {
+            loopRecoveries += 1;
+            return true;
+          },
+        }
+      ),
+    (err) => err instanceof AuthRequiredError
+  );
+  assert.equal(loopAttempts, 2);
+  assert.equal(loopRecoveries, 1);
+
+  // 4. Image requests requiring Google auth skip guest recovery and open AuthModal path immediately
+  let imageRecoveries = 0;
+  await assert.rejects(
+    () =>
+      runWithGuestSessionRecovery(
+        async () => {
+          throw new AuthRequiredError('Image solving requires Google Sign-In.');
+        },
+        {
+          requiresGoogleAuth: true,
+          isGoogleUser: false,
+          canAttemptGuestRecovery: true,
+          recoverGuestSession: async () => {
+            imageRecoveries += 1;
+            return true;
+          },
+        }
+      ),
+    (err) => err instanceof AuthRequiredError
+  );
+  assert.equal(imageRecoveries, 0);
+
+  // 5. Intentional guest-session recovery preserves active guest conversation state while direct switch resets
+  assert.equal(
+    classifyAuthTransition({
+      prevUid: 'anon_old',
+      currentUid: 'anon_recovered',
+      wasGoogle: false,
+      isGoogleUser: false,
+      hasPendingGuestMigration: false,
+      deletionBlocking: false,
+      isRecoveringGuestSession: true,
+    }),
+    'none'
+  );
+  assert.equal(
+    classifyAuthTransition({
+      prevUid: 'anon_old',
+      currentUid: 'anon_other',
+      wasGoogle: false,
+      isGoogleUser: false,
+      hasPendingGuestMigration: false,
+      deletionBlocking: false,
+    }),
+    'reset'
+  );
 });
 
 console.log(`\nTotal: ${passed + failed}, Passed: ${passed}, Failed: ${failed}`);

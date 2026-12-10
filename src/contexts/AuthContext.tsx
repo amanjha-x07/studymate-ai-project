@@ -91,7 +91,7 @@ interface AuthContextValue {
   accountDeletionStatus: AccountDeletionStatus;
   accountDeletionError: string | null;
   isDeletionGuardActive: boolean;
-  ensureGuestSession: () => Promise<boolean>;
+  ensureGuestSession: (options?: { recoverIfNeeded?: boolean }) => Promise<boolean>;
   signInWithGoogle: (language: LanguageCode, learningMode: LearningModeId) => Promise<boolean>;
   signOutUser: () => Promise<boolean>;
   deleteGoogleAccount: () => Promise<AccountDeletionOutcome>;
@@ -335,6 +335,7 @@ export const AuthProvider: React.FC<{
   const anonInitInFlightRef = useRef<Promise<boolean> | null>(null);
   const signInInFlightRef = useRef<Promise<boolean> | null>(null);
   const isSigningInRef = useRef(false);
+  const isRecoveringGuestRef = useRef(false);
   const profileSyncInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
   const verificationContextByUidRef = useRef<Map<string, GoogleVerificationContext>>(new Map());
   const redirectResolvedRef = useRef(false);
@@ -654,7 +655,7 @@ export const AuthProvider: React.FC<{
         return;
       }
 
-      if (isSigningInRef.current || signInInFlightRef.current) {
+      if (isSigningInRef.current || signInInFlightRef.current || isRecoveringGuestRef.current) {
         return;
       }
 
@@ -862,46 +863,67 @@ export const AuthProvider: React.FC<{
     syncUserProfileOnce,
   ]);
 
-  const ensureGuestSession = useCallback(async (): Promise<boolean> => {
-    if (deletionGuardActiveRef.current || isAccountDeletionInProgress()) {
-      return false;
-    }
-    if (isSigningInRef.current || signInInFlightRef.current) {
-      return false;
-    }
-
-    const current = auth.currentUser;
-    if (current?.isAnonymous) {
-      setUser(current);
-      setAuthSnapshot(toAuthSnapshot(current));
-      setAuthReady(true);
-      return true;
-    }
-
-    // Keep a valid verified account. Replace only an unverified non-guest
-    // session when the user explicitly continues with typed Guest Mode use.
-    const cachedContext = current ? verificationContextByUidRef.current.get(current.uid) : null;
-    if (current && (current.emailVerified || isVerifiedGoogleAccountUser(current, cachedContext))) {
-      return true;
-    }
-
-    if (current) {
-      try {
-        await signOut(auth);
-        activeUidRef.current = null;
-        setProfileReady(false);
-        setUser(null);
-        setAuthSnapshot(null);
-      } catch (err: unknown) {
-        const code = getFirebaseAuthErrorCode(err);
-        console.error('Could not switch to guest session.', code ? { code } : undefined);
+  const ensureGuestSession = useCallback(
+    async (options?: { recoverIfNeeded?: boolean }): Promise<boolean> => {
+      if (deletionGuardActiveRef.current || isAccountDeletionInProgress()) {
         return false;
       }
-    }
+      if (isSigningInRef.current || signInInFlightRef.current) {
+        return false;
+      }
 
-    anonInitAttemptedRef.current = true;
-    return startAnonymousSession();
-  }, [startAnonymousSession]);
+      const recoverIfNeeded = Boolean(options?.recoverIfNeeded);
+      const current = auth.currentUser;
+      if (current?.isAnonymous && !recoverIfNeeded) {
+        setUser(current);
+        setAuthSnapshot(toAuthSnapshot(current));
+        setAuthReady(true);
+        return true;
+      }
+
+      // Keep a valid verified account. Replace only an unverified non-guest
+      // session when the user continues with typed Guest Mode use, or rotate a
+      // broken/expired anonymous session during controlled guest recovery.
+      const cachedContext = current ? verificationContextByUidRef.current.get(current.uid) : null;
+      if (
+        current &&
+        !current.isAnonymous &&
+        (current.emailVerified || isVerifiedGoogleAccountUser(current, cachedContext))
+      ) {
+        return true;
+      }
+
+      if (current) {
+        isRecoveringGuestRef.current = true;
+        try {
+          await signOut(auth);
+          activeUidRef.current = null;
+          if (!recoverIfNeeded) {
+            setProfileReady(false);
+            setUser(null);
+            setAuthSnapshot(null);
+          }
+          anonInitAttemptedRef.current = true;
+          return await startAnonymousSession();
+        } catch (err: unknown) {
+          const code = getFirebaseAuthErrorCode(err);
+          console.error('Could not switch to guest session.', code ? { code } : undefined);
+          if (!auth.currentUser) {
+            setProfileReady(false);
+            setUser(null);
+            setAuthSnapshot(null);
+          }
+          return false;
+        } finally {
+          isRecoveringGuestRef.current = false;
+        }
+      }
+
+      anonInitAttemptedRef.current = true;
+      return startAnonymousSession();
+    },
+    [startAnonymousSession]
+  );
 
   const signInWithGoogle = useCallback(
     async (prefLang: LanguageCode, prefMode: LearningModeId): Promise<boolean> => {

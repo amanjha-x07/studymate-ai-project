@@ -630,12 +630,26 @@ async function requestApiJson<T>(
       if (externalSignal?.aborted || externalCancelled) {
         throw new RequestCancelledError();
       }
-      const refreshedToken = await currentUser.getIdToken(true);
+      let refreshedToken: string;
+      try {
+        refreshedToken = await currentUser.getIdToken(true);
+      } catch (refreshErr: unknown) {
+        if (isRequestCancelledError(refreshErr) || externalCancelled || externalSignal?.aborted) {
+          throw new RequestCancelledError();
+        }
+        if (isNetworkError(refreshErr) || refreshErr instanceof TypeError) {
+          throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
+        }
+        throw new AuthRequiredError('Please refresh or sign in with Google to use StudyMate AI.');
+      }
       response = await sendRequest(refreshedToken);
     }
   } catch (err: unknown) {
     if (isRequestCancelledError(err) || externalCancelled || externalSignal?.aborted) {
       throw new RequestCancelledError();
+    }
+    if (isAuthRequiredError(err) || err instanceof NetworkConnectionError) {
+      throw err;
     }
     if (timedOut || (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'))) {
       throw new Error('The request took too long and timed out. Please try again.');
@@ -651,6 +665,50 @@ async function requestApiJson<T>(
   }
 
   return parseApiJsonResponse<T>(response, fallbackError, isOfflineFn);
+}
+
+export async function runWithGuestSessionRecovery<T>(
+  operation: () => Promise<T>,
+  options: {
+    requiresGoogleAuth: boolean;
+    isGoogleUser: boolean;
+    canAttemptGuestRecovery: boolean;
+    alreadyAttemptedRecovery?: boolean;
+    recoverGuestSession?: () => Promise<boolean>;
+    isAborted?: () => boolean;
+  }
+): Promise<T> {
+  let recoveredOnce = Boolean(options.alreadyAttemptedRecovery);
+  while (true) {
+    try {
+      return await operation();
+    } catch (err: unknown) {
+      if (options.isAborted?.() || isRequestCancelledError(err)) {
+        throw err;
+      }
+      if (
+        !isAuthRequiredError(err) ||
+        options.requiresGoogleAuth ||
+        options.isGoogleUser ||
+        !options.canAttemptGuestRecovery ||
+        recoveredOnce ||
+        !options.recoverGuestSession
+      ) {
+        throw err;
+      }
+
+      recoveredOnce = true;
+      const recovered = await options.recoverGuestSession();
+      if (options.isAborted?.()) {
+        throw new RequestCancelledError();
+      }
+      if (!recovered) {
+        throw new AuthRequiredError(
+          'Unable to restore your Guest Mode session. Please check your connection or sign in with Google.'
+        );
+      }
+    }
+  }
 }
 
 export async function getApiJson<T>(

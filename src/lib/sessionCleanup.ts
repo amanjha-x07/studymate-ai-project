@@ -17,6 +17,7 @@ export interface AuthTransitionInput {
   isGoogleUser: boolean;
   hasPendingGuestMigration: boolean;
   deletionBlocking: boolean;
+  isRecoveringGuestSession?: boolean;
 }
 
 export type AuthTransitionDecision = 'none' | 'guest-upgrade' | 'reset';
@@ -24,7 +25,7 @@ export type AuthTransitionDecision = 'none' | 'guest-upgrade' | 'reset';
 /**
  * Classifies an auth state transition so transient user state is cleared on sign-out
  * and account switches, preserved during initial hydration or same-user renders, and
- * kept intact when upgrading an active guest session to Google.
+ * kept intact when upgrading an active guest session to Google or recovering a guest session.
  */
 export function classifyAuthTransition(input: AuthTransitionInput): AuthTransitionDecision {
   const {
@@ -34,6 +35,7 @@ export function classifyAuthTransition(input: AuthTransitionInput): AuthTransiti
     isGoogleUser,
     hasPendingGuestMigration,
     deletionBlocking,
+    isRecoveringGuestSession = false,
   } = input;
 
   if (prevUid === null) {
@@ -42,6 +44,10 @@ export function classifyAuthTransition(input: AuthTransitionInput): AuthTransiti
 
   if (prevUid === currentUid) {
     return wasGoogle && !isGoogleUser ? 'reset' : 'none';
+  }
+
+  if (isRecoveringGuestSession && currentUid !== null && !wasGoogle && !isGoogleUser && !deletionBlocking) {
+    return 'none';
   }
 
   const keepGuestUpgradeSession = Boolean(

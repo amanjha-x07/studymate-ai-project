@@ -16,6 +16,7 @@ import {
   loadGuestConceptMastery,
   saveGuestConceptMastery,
 } from './lib/adaptiveEngine';
+import { auth } from './lib/firebase';
 import {
   clearPendingGoogleRedirectSnapshot,
   loadPendingGoogleRedirectSnapshot,
@@ -64,6 +65,7 @@ import {
   isQuotaLimitError,
   isRequestCancelledError,
   postApiJson,
+  runWithGuestSessionRecovery,
 } from './utils/networkError';
 import {
   normalizeTopicInput,
@@ -358,6 +360,7 @@ function StudyWorkspace({
       : null
   );
   const lastRetryRef = useRef<PendingRetryAction | null>(null);
+  const guestRecoveryPreservingStateRef = useRef<boolean>(false);
   const activeConversationNonceRef = useRef<number>(0);
   const activeTurnAbortControllerRef = useRef<AbortController | null>(null);
   const userCancelledTurnRef = useRef<boolean>(false);
@@ -481,7 +484,12 @@ function StudyWorkspace({
       isGoogleUser,
       hasPendingGuestMigration: Boolean(pendingGuestMigrationRef.current),
       deletionBlocking,
+      isRecoveringGuestSession: guestRecoveryPreservingStateRef.current,
     });
+
+    if (currentUid !== null && currentUid !== prevUid) {
+      guestRecoveryPreservingStateRef.current = false;
+    }
 
     prevUserIdRef.current = currentUid;
     prevIsGoogleUserRef.current = isGoogleUser;
@@ -706,8 +714,29 @@ function StudyWorkspace({
     [masteryRecords, user, isGoogleUser, profileReady, deletionBlocking]
   );
 
+  const recoverGuestSessionForRetry = useCallback(async (): Promise<boolean> => {
+    if (deletionBlocking || (user && isAccountWriteBlocked(user.uid))) {
+      return false;
+    }
+    const uidBefore = user?.uid ?? auth.currentUser?.uid ?? null;
+    guestRecoveryPreservingStateRef.current = true;
+    let recovered = false;
+    try {
+      recovered = await ensureGuestSession({ recoverIfNeeded: true });
+      return recovered;
+    } finally {
+      const uidAfter = auth.currentUser?.uid ?? null;
+      if (!recovered || !uidAfter || uidAfter === uidBefore) {
+        guestRecoveryPreservingStateRef.current = false;
+      }
+    }
+  }, [deletionBlocking, ensureGuestSession, user]);
+
   const executeStudyTurn = useCallback(
-    async (params: PendingRetryAction) => {
+    async (
+      params: PendingRetryAction,
+      options?: { guestRecoveryAttempted?: boolean }
+    ) => {
       const {
         text,
         image,
@@ -740,8 +769,12 @@ function StudyWorkspace({
       setRequestError(null);
 
       try {
-        let assistantMessage: ChatMessage;
-        let assistantTextForHistory = '';
+        const runStudyAttempt = async (): Promise<{
+          assistantMessage: ChatMessage;
+          assistantTextForHistory: string;
+        } | null> => {
+          let assistantMessage: ChatMessage;
+          let assistantTextForHistory = '';
 
         if (feature === 'chat') {
           const payload = await postApiJson<{ reply?: string; quota?: DailyQuotaSummary }>(
@@ -756,7 +789,7 @@ function StudyWorkspace({
           );
 
           if (isTurnAborted()) {
-            return;
+            return null;
           }
 
           if (payload.quota) {
@@ -802,7 +835,7 @@ function StudyWorkspace({
               { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
-              return;
+              return null;
             }
             if (solved.quota) {
               setQuotaSummary(solved.quota);
@@ -836,7 +869,7 @@ function StudyWorkspace({
               { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
-              return;
+              return null;
             }
             if (explained.quota) {
               setQuotaSummary(explained.quota);
@@ -867,7 +900,7 @@ function StudyWorkspace({
               { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
-              return;
+              return null;
             }
             if (notes.quota) {
               setQuotaSummary(notes.quota);
@@ -898,7 +931,7 @@ function StudyWorkspace({
               { signal: turnAbortController.signal }
             );
             if (isTurnAborted()) {
-              return;
+              return null;
             }
             if (quiz.quota) {
               setQuotaSummary(quiz.quota);
@@ -917,9 +950,26 @@ function StudyWorkspace({
           }
         }
 
-        if (isTurnAborted()) {
+          return { assistantMessage, assistantTextForHistory };
+        };
+
+        const attemptOutcome = await runWithGuestSessionRecovery(runStudyAttempt, {
+          requiresGoogleAuth: Boolean(image),
+          isGoogleUser,
+          canAttemptGuestRecovery:
+            !isGoogleUser &&
+            !deletionBlocking &&
+            !(user && isAccountWriteBlocked(user.uid)) &&
+            (!user || isGuest),
+          alreadyAttemptedRecovery: Boolean(options?.guestRecoveryAttempted),
+          recoverGuestSession: recoverGuestSessionForRetry,
+          isAborted: isTurnAborted,
+        });
+
+        if (!attemptOutcome || isTurnAborted()) {
           return;
         }
+        const { assistantMessage, assistantTextForHistory } = attemptOutcome;
 
         lastRetryRef.current = null;
         setMessages((prev) => [...prev, assistantMessage]);
@@ -999,7 +1049,17 @@ function StudyWorkspace({
         }
       }
     },
-    [language, learningMode, user, isGoogleUser, profileReady, deletionBlocking, nextClientMsgId]
+    [
+      language,
+      learningMode,
+      user,
+      isGuest,
+      isGoogleUser,
+      profileReady,
+      deletionBlocking,
+      nextClientMsgId,
+      recoverGuestSessionForRetry,
+    ]
   );
 
   const handleCancelTurn = useCallback(() => {
@@ -1794,6 +1854,11 @@ function StudyWorkspace({
                 masteryRecords={masteryRecords}
                 isSignedIn={isGoogleUser}
                 canCallApi={Boolean(authReady && user && !deletionBlocking)}
+                onEnsureGuestSession={async (opts) =>
+                  opts?.recoverIfNeeded
+                    ? recoverGuestSessionForRetry()
+                    : ensureGuestSession()
+                }
                 onQuotaUpdated={setQuotaSummary}
                 onSaveConceptRecord={handleSaveConceptRecord}
                 onClearTopicMastery={handleClearTopicMastery}
@@ -1827,8 +1892,37 @@ function StudyWorkspace({
               onRetryLast={() => {
                 if (submitLockRef.current || isSending || deletionBlocking) return;
                 if (lastRetryRef.current) {
+                  const pendingRetry = lastRetryRef.current;
+                  if (pendingRetry.image && !isGoogleUser) {
+                    setRequestError(
+                      'Image solving requires Google Sign-In. Sign in with Google to upload photos, or type your question in Guest Mode.'
+                    );
+                    setAuthModalMode('signin');
+                    setAuthModalOpen(true);
+                    return;
+                  }
                   submitLockRef.current = true;
-                  void executeStudyTurn(lastRetryRef.current);
+                  if (
+                    !pendingRetry.image &&
+                    !isGoogleUser &&
+                    (!user || !isGuest || !auth.currentUser)
+                  ) {
+                    void (async () => {
+                      const recovered = await recoverGuestSessionForRetry();
+                      if (!recovered) {
+                        submitLockRef.current = false;
+                        setRequestError(
+                          'Unable to restore your Guest Mode session. Please check your connection or sign in with Google.'
+                        );
+                        setAuthModalMode('signin');
+                        setAuthModalOpen(true);
+                        return;
+                      }
+                      await executeStudyTurn(pendingRetry, { guestRecoveryAttempted: true });
+                    })();
+                    return;
+                  }
+                  void executeStudyTurn(pendingRetry);
                 } else if (activeChatId) {
                   void handleSelectSavedChat(activeChatId);
                 } else {

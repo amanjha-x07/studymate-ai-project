@@ -555,12 +555,18 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
 
   const rawMessage = extractGeminiErrorMessage(err);
   const statusCode = extractGeminiStatusCode(err);
+  const hasExplicitHttp403Status =
+    /"(?:code|status)"\s*:\s*403\b/i.test(rawMessage) ||
+    /\bHTTP(?:\/[0-9.]+)?\s+403\b/i.test(rawMessage) ||
+    /\bstatus(?:\s*code)?\s*[:=]\s*403\b/i.test(rawMessage) ||
+    /\b403\s+(?:Forbidden|Permission\s+Denied)\b/i.test(rawMessage) ||
+    /\[403(?:\s+Forbidden)?\]/i.test(rawMessage);
 
   if (
     statusCode === 403 ||
     rawMessage.includes('API_KEY_INVALID') ||
     rawMessage.includes('PERMISSION_DENIED') ||
-    rawMessage.includes('403')
+    hasExplicitHttp403Status
   ) {
     console.error('[StudyMate AI Gemini Error]', { category: 'provider_auth', status: 503 });
     return {
@@ -576,7 +582,13 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
       status: 429,
       dailyOrDisabled: rateInfo.isDailyOrDisabledQuota,
     });
-    if (!rateInfo.isDailyOrDisabledQuota && rateInfo.retryDelayMs) {
+    if (rateInfo.isDailyOrDisabledQuota) {
+      return {
+        status: 429,
+        message: 'Free-tier AI daily request quota has been reached. Please try again later.',
+      };
+    }
+    if (rateInfo.retryDelayMs) {
       const waitSec = Math.max(1, Math.ceil(rateInfo.retryDelayMs / 1000));
       return {
         status: 429,
@@ -625,6 +637,18 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
     };
   }
 
+  const sanitizeProviderLogText = (rawText: string, maxLen: number): string =>
+    rawText
+      .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_API_KEY]')
+      .replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+      .replace(/([?&](?:key|token|access_token|id_token)=)[^&\s"']+/gi, '$1[REDACTED]')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+      .replace(/(\b(?:uid|user_id|userId)\s*[:=]\s*)[^\s,;}"']+/gi, '$1[REDACTED_UID]')
+      .replace(/\busers\/[A-Za-z0-9._-]+/gi, 'users/[REDACTED_UID]')
+      .replace(/(?:[A-Za-z]:)?(?:\\[^\s"';,)}]+){2,}/g, '[REDACTED_PATH]')
+      .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[REDACTED_PATH]')
+      .slice(0, maxLen);
+
   const providerError = err as {
     status?: unknown;
     statusText?: unknown;
@@ -632,11 +656,7 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
   };
   const safeProviderMessage =
     typeof providerError?.message === 'string'
-      ? providerError.message
-          .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
-          .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
-          .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
-          .slice(0, 500)
+      ? sanitizeProviderLogText(providerError.message, 500)
       : undefined;
 
   console.error('[StudyMate AI Gemini Error]', {
@@ -647,7 +667,7 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
       typeof providerError?.status === 'number' ? providerError.status : undefined,
     providerStatusText:
       typeof providerError?.statusText === 'string'
-        ? providerError.statusText.slice(0, 120)
+        ? sanitizeProviderLogText(providerError.statusText, 120)
         : undefined,
     providerMessage: safeProviderMessage,
   });
@@ -709,8 +729,8 @@ function parseJsonSafely<T>(rawText: string): T {
   return JSON.parse(unfenced) as T;
 }
 
-const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+export const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+export const FALLBACK_MODEL = 'gemini-3.5-flash';
 
 const defaultModelCooldownState: ModelCooldownStateMap = {};
 
@@ -835,7 +855,11 @@ async function generateContentWithFallback(
   // If primary is cooled down and fallback is available, route directly to fallback with bounded transient retries
   if (primaryInCooldown && !fallbackInCooldown) {
     return await withRetry(
-      () => runAttemptWithTimeout(FALLBACK_MODEL, config),
+      () =>
+        runAttemptWithTimeout(FALLBACK_MODEL, {
+          ...config,
+          thinkingConfig: { thinkingLevel },
+        }),
       {
         maxTransientRetries: 3,
         maxRateLimitRetries: 1,
@@ -884,7 +908,11 @@ async function generateContentWithFallback(
 
     try {
       return await withRetry(
-        () => runAttemptWithTimeout(FALLBACK_MODEL, config),
+        () =>
+          runAttemptWithTimeout(FALLBACK_MODEL, {
+            ...config,
+            thinkingConfig: { thinkingLevel },
+          }),
         {
           maxTransientRetries: 3,
           maxRateLimitRetries: 1,
@@ -1131,7 +1159,13 @@ async function generateQuizStreamWithFallback(
   };
 
   const runFallbackStream = () =>
-    withRetry(() => runStreamAttempt(FALLBACK_MODEL, config), {
+    withRetry(
+      () =>
+        runStreamAttempt(FALLBACK_MODEL, {
+          ...config,
+          thinkingConfig: { thinkingLevel },
+        }),
+      {
       maxTransientRetries: 2,
       maxRateLimitRetries: 1,
       baseDelayMs: 600,

@@ -40,11 +40,13 @@ import type {
   LanguageCode,
 } from '../types/study';
 import {
+  AuthRequiredError,
   formatUserFacingError,
   isAuthRequiredError,
   isQuotaLimitError,
   isRequestCancelledError,
   postApiJson,
+  runWithGuestSessionRecovery,
 } from '../utils/networkError';
 import { MasteryRadarChart, type RadarAxisItem } from './MasteryRadarChart';
 
@@ -54,6 +56,7 @@ interface AdaptivePracticeViewProps {
   masteryRecords: ConceptPerformance[];
   isSignedIn: boolean;
   canCallApi?: boolean;
+  onEnsureGuestSession?: (options?: { recoverIfNeeded?: boolean }) => Promise<boolean>;
   onQuotaUpdated?: (quota: DailyQuotaSummary) => void;
   onSaveConceptRecord: (record: ConceptPerformance) => Promise<void>;
   onClearTopicMastery: (subjectTopic: string) => Promise<void>;
@@ -70,6 +73,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
   masteryRecords,
   isSignedIn,
   canCallApi = true,
+  onEnsureGuestSession,
   onQuotaUpdated,
   onSaveConceptRecord,
   onClearTopicMastery,
@@ -329,22 +333,50 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
             correctCount: r.correctCount,
           }));
 
-        const payload = await postApiJson<AdaptiveNextResponse>(
-          '/api/study/adaptive-next',
+        let alreadyAttemptedRecovery = false;
+        if (!isSignedIn && !canCallApi && onEnsureGuestSession) {
+          const restored = await onEnsureGuestSession({ recoverIfNeeded: true });
+          if (abortController.signal.aborted || activeRequestIdRef.current !== requestId) {
+            return;
+          }
+          if (!restored) {
+            throw new AuthRequiredError(
+              'Unable to restore your Guest Mode session. Please check your connection or sign in with Google.'
+            );
+          }
+          alreadyAttemptedRecovery = true;
+        }
+
+        const payload = await runWithGuestSessionRecovery(
+          () =>
+            postApiJson<AdaptiveNextResponse>(
+              '/api/study/adaptive-next',
+              {
+                topic: targetTopic,
+                language,
+                targetDifficulty: decision.difficultyLevel,
+                targetConcept: conceptsPool.length > 0 || pin ? decision.conceptName : undefined,
+                availableConcepts: conceptsPool,
+                conceptStats: statsPayload,
+                recentQuestions: recentPool.slice(-20),
+                sessionHistory: historyPool.slice(-20),
+                sessionStreak: streakPool,
+                reinforceDifferentAngle: Boolean(decision.reinforceDifferentAngle),
+              },
+              'Failed to load adaptive question',
+              { signal: abortController.signal }
+            ),
           {
-            topic: targetTopic,
-            language,
-            targetDifficulty: decision.difficultyLevel,
-            targetConcept: conceptsPool.length > 0 || pin ? decision.conceptName : undefined,
-            availableConcepts: conceptsPool,
-            conceptStats: statsPayload,
-            recentQuestions: recentPool.slice(-20),
-            sessionHistory: historyPool.slice(-20),
-            sessionStreak: streakPool,
-            reinforceDifferentAngle: Boolean(decision.reinforceDifferentAngle),
-          },
-          'Failed to load adaptive question',
-          { signal: abortController.signal }
+            requiresGoogleAuth: false,
+            isGoogleUser: isSignedIn,
+            canAttemptGuestRecovery: !isSignedIn && Boolean(onEnsureGuestSession),
+            alreadyAttemptedRecovery,
+            recoverGuestSession: onEnsureGuestSession
+              ? () => onEnsureGuestSession({ recoverIfNeeded: true })
+              : undefined,
+            isAborted: () =>
+              abortController.signal.aborted || activeRequestIdRef.current !== requestId,
+          }
         );
         if (abortController.signal.aborted || activeRequestIdRef.current !== requestId) {
           return;
@@ -433,6 +465,9 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
       pinnedConcept,
       resolvedTopic,
       language,
+      isSignedIn,
+      canCallApi,
+      onEnsureGuestSession,
       onQuotaUpdated,
     ]
   );
@@ -799,7 +834,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                   </h2>
                   <p className="text-sm leading-relaxed text-rose-900">{error}</p>
                   <div className="flex flex-wrap items-center gap-2.5">
-                    {!isSignedIn && (
+                    {!isSignedIn && wasAuthBlockedRef.current && (
                       <button
                         type="button"
                         onClick={() => onOpenAuth('signin')}

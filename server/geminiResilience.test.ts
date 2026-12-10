@@ -3,9 +3,14 @@ import type { GoogleGenAI } from '@google/genai';
 import {
   ClientRequestAbortedError,
   createStudyHandlers,
+  FALLBACK_MODEL,
   formatGeminiError,
   isClientRequestAbortedError,
+  PRIMARY_MODEL,
 } from './gemini.ts';
+
+assert.equal(PRIMARY_MODEL, 'gemini-3.5-flash-lite');
+assert.equal(FALLBACK_MODEL, 'gemini-3.5-flash');
 
 function explainSuccessPayload(title: string) {
   return JSON.stringify({
@@ -42,15 +47,20 @@ async function runTests() {
   // 1. Primary 429 daily quota fails over to fallback and retries transient "high demand" / 503 errors
   {
     const modelsCalled: string[] = [];
+    const thinkingLevelsPassed: unknown[] = [];
     let fallbackAttempts = 0;
 
     const handlers = createStudyHandlers({
       getClient: () =>
         ({
           models: {
-            generateContent: async (args: { model: string }) => {
+            generateContent: async (args: {
+              model: string;
+              config?: { thinkingConfig?: { thinkingLevel?: unknown } };
+            }) => {
               modelsCalled.push(args.model);
-              if (args.model === 'gemini-4-hydrogen') {
+              thinkingLevelsPassed.push(args.config?.thinkingConfig?.thinkingLevel);
+              if (args.model === PRIMARY_MODEL) {
                 throw new Error(
                   '{"error":{"code":429,"message":"Generate content requests per day limit exceeded on Free Tier.","status":"RESOURCE_EXHAUSTED"}}'
                 );
@@ -74,12 +84,17 @@ async function runTests() {
     const result = await handlers.generateExplanation('Paging', 'en', 'new', [], 'user-1');
     assert.equal(result.title, 'Recovered After 3 Fallback Retries');
     assert.deepEqual(modelsCalled, [
-      'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-3.1-flash-lite',
+      PRIMARY_MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
     ]);
+    assert.equal(
+      thinkingLevelsPassed.every((lvl) => Boolean(lvl)),
+      true,
+      'Both primary and fallback models must receive thinkingConfig.thinkingLevel'
+    );
     console.log('PASS: Primary 429 fails over and retries 3 transient 503/high-demand errors on fallback');
   }
 
@@ -93,7 +108,7 @@ async function runTests() {
         ({
           models: {
             generateContent: async (args: { model: string }) => {
-              if (args.model === 'gemini-4-hydrogen') {
+              if (args.model === PRIMARY_MODEL) {
                 throw new Error(
                   '{"error":{"code":429,"message":"Generate content requests per day limit exceeded on Free Tier.","status":"RESOURCE_EXHAUSTED"}}'
                 );
@@ -170,7 +185,7 @@ async function runTests() {
         ({
           models: {
             generateContentStream: async (args: { model: string }) => {
-              if (args.model === 'gemini-4-hydrogen') {
+              if (args.model === PRIMARY_MODEL) {
                 throw new Error('{"error":{"code":429,"message":"Requests per day limit exceeded.","status":"RESOURCE_EXHAUSTED"}}');
               }
               fallbackStreamAttempts += 1;
@@ -231,7 +246,7 @@ async function runTests() {
               model: string;
               config?: { abortSignal?: AbortSignal };
             }) => {
-              if (args.model === 'gemini-4-hydrogen') {
+              if (args.model === PRIMARY_MODEL) {
                 throw new Error(
                   '{"error":{"code":429,"message":"Requests per day limit exceeded.","status":"RESOURCE_EXHAUSTED"}}'
                 );
@@ -276,7 +291,7 @@ async function runTests() {
               model: string;
               config?: { abortSignal?: AbortSignal };
             }) => {
-              if (args.model === 'gemini-4-hydrogen') {
+              if (args.model === PRIMARY_MODEL) {
                 throw new Error(
                   '{"error":{"code":429,"message":"Requests per day limit exceeded.","status":"RESOURCE_EXHAUSTED"}}'
                 );
@@ -330,7 +345,7 @@ async function runTests() {
               model: string;
               config?: { abortSignal?: AbortSignal };
             }) => {
-              if (args.model === 'gemini-4-hydrogen') {
+              if (args.model === PRIMARY_MODEL) {
                 throw new Error(
                   '{"error":{"code":429,"message":"Requests per day limit exceeded.","status":"RESOURCE_EXHAUSTED"}}'
                 );
@@ -489,6 +504,47 @@ async function runTests() {
     assert.equal(quizCalls, 1);
     assert.equal(handlers.getInFlightCount(), 0);
     console.log('PASS: Quiz and Chat coalesce same-UID requests with waiter-ref-counted abort safety');
+  }
+
+  // 11. HTTP 403 detection does not misclassify unrelated text containing "403"
+  {
+    const origError = console.error;
+    const logged: string[] = [];
+    console.error = (...args: unknown[]) => {
+      logged.push(JSON.stringify(args));
+    };
+    try {
+      const unrelated = formatGeminiError(
+        new Error('Unexpected upstream parser error near token 40312 on problem 403')
+      );
+      assert.equal(unrelated.status, 500);
+      assert.equal(
+        unrelated.message,
+        'Unable to generate study content right now. Please try again.'
+      );
+      assert.equal(logged.some((entry) => entry.includes('provider_auth')), false);
+
+      logged.length = 0;
+      const explicit403 = formatGeminiError(
+        Object.assign(new Error('Forbidden'), { status: 403 })
+      );
+      assert.equal(explicit403.status, 503);
+      assert.equal(
+        explicit403.message,
+        'The AI service is temporarily unavailable. Please try again later.'
+      );
+      assert.equal(logged.some((entry) => entry.includes('provider_auth')), true);
+
+      logged.length = 0;
+      const json403 = formatGeminiError(
+        new Error('{"error":{"code":403,"message":"Access denied","status":"PERMISSION_DENIED"}}')
+      );
+      assert.equal(json403.status, 503);
+      assert.equal(logged.some((entry) => entry.includes('provider_auth')), true);
+    } finally {
+      console.error = origError;
+    }
+    console.log('PASS: HTTP 403 detection ignores unrelated "403" substrings and catches genuine 403/auth errors');
   }
 }
 
