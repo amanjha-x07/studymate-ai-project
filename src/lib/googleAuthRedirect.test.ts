@@ -13,7 +13,11 @@ import {
   resolveGoogleRedirectOutcome,
   savePendingGoogleRedirectSnapshot,
 } from './googleAuthRedirect.ts';
-import { completeGoogleSignInWithGuard } from '../contexts/AuthContext.tsx';
+import {
+  completeGoogleSignInWithGuard,
+  isVerifiedGoogleAccountUser,
+  pickSettledPopupUser,
+} from '../contexts/AuthContext.tsx';
 import { classifyAuthTransition } from './sessionCleanup.ts';
 
 interface TestCase {
@@ -487,6 +491,11 @@ const tests: TestCase[] = [
       assert.doesNotMatch(authContextSrc, /signInWithRedirect\(/);
       assert.doesNotMatch(authContextSrc, /linkWithPopup\(/);
       assert.match(authContextSrc, /signInWithPopup\(auth, googleProvider\)/);
+      assert.match(authContextSrc, /getAdditionalUserInfo/);
+      assert.match(authContextSrc, /getIdTokenResult/);
+      assert.match(authContextSrc, /pickSettledPopupUser/);
+      assert.match(authContextSrc, /isVerifiedGoogleAccountUser/);
+      assert.match(authContextSrc, /\[StudyMate Auth\] Google sign-in settled/);
       assert.match(authContextSrc, /authStateReady/);
       assert.match(authContextSrc, /reload\(\)/);
       assert.match(authContextSrc, /signInInFlightRef/);
@@ -497,6 +506,14 @@ const tests: TestCase[] = [
       assert.match(authContextSrc, /auth\/popup-closed-by-user/);
       assert.match(authContextSrc, /auth\/unauthorized-domain/);
       assert.match(authContextSrc, /auth\/operation-not-allowed/);
+
+      // Ensure diagnostic logs never print raw tokens, emails, or UIDs
+      const authLogBlocks =
+        authContextSrc.match(/console\.(?:info|warn|error)\(\s*'\[StudyMate Auth\][^;]+;/g) ?? [];
+      assert.ok(authLogBlocks.length >= 3);
+      for (const block of authLogBlocks) {
+        assert.doesNotMatch(block, /email\s*:|uid\s*:|accessToken|idToken|refreshToken/i);
+      }
 
       // AuthModal keeps Guest Mode and does not auto-clear errors on open
       assert.match(authModalSrc, /Continue in Guest Mode/);
@@ -510,6 +527,200 @@ const tests: TestCase[] = [
       assert.match(appSrc, /if \(!authReady \|\| authBusy\) return;/);
       assert.doesNotMatch(appSrc, /savePendingGoogleRedirectSnapshot/);
       assert.match(appSrc, /redirectAuthErrorPending/);
+    },
+  },
+  {
+    name: 'isVerifiedGoogleAccountUser trusts verified Google token/OIDC sessions while rejecting Email/Password, anonymous, and explicitly unverified accounts',
+    run: () => {
+      const googleUserFalseEmailVerified = {
+        isAnonymous: false,
+        emailVerified: false,
+        providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+      };
+
+      // Google user with User.emailVerified=false is accepted when ID token claim confirms email_verified
+      assert.equal(
+        isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
+          signInProvider: 'google.com',
+          tokenEmailVerified: true,
+        }),
+        true
+      );
+
+      // Google user with User.emailVerified=false is accepted when Google OIDC AdditionalUserInfo confirms email_verified
+      assert.equal(
+        isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
+          additionalProviderId: 'google.com',
+          additionalProfileEmailVerified: true,
+        }),
+        true
+      );
+
+      // Google user authenticated via google.com provider is accepted unless Google explicitly marked email_verified=false
+      assert.equal(
+        isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
+          signInProvider: 'google.com',
+        }),
+        true
+      );
+
+      // Explicitly unverified Google OIDC profile must still be rejected
+      assert.equal(
+        isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
+          signInProvider: 'google.com',
+          tokenEmailVerified: false,
+          additionalProviderId: 'google.com',
+          additionalProfileEmailVerified: false,
+        }),
+        false
+      );
+
+      // Without trusted context and with User.emailVerified=false, fallback stays rejected
+      assert.equal(isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, null), false);
+
+      // Email/Password sign-in must NEVER bypass email verification even if linked with Google
+      assert.equal(
+        isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
+          signInProvider: 'password',
+          tokenEmailVerified: false,
+          additionalProviderId: 'google.com',
+          additionalProfileEmailVerified: true,
+        }),
+        false
+      );
+      assert.equal(
+        isVerifiedGoogleAccountUser(
+          {
+            isAnonymous: false,
+            emailVerified: false,
+            providerData: [{ providerId: 'password' } as User['providerData'][number]],
+          },
+          {
+            signInProvider: 'google.com',
+            tokenEmailVerified: true,
+          }
+        ),
+        false
+      );
+
+      // Anonymous guest users must always be rejected
+      assert.equal(
+        isVerifiedGoogleAccountUser(
+          {
+            isAnonymous: true,
+            emailVerified: false,
+            providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+          },
+          {
+            signInProvider: 'google.com',
+            tokenEmailVerified: true,
+          }
+        ),
+        false
+      );
+      assert.equal(
+        isVerifiedGoogleAccountUser(
+          {
+            isAnonymous: false,
+            emailVerified: true,
+            providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+          },
+          {
+            signInProvider: 'anonymous',
+            tokenEmailVerified: true,
+          }
+        ),
+        false
+      );
+    },
+  },
+  {
+    name: 'pickSettledPopupUser prevents inspecting a stale anonymous auth.currentUser instead of popupResult.user',
+    run: () => {
+      const staleAnonUser = { uid: 'anon-stale-1', isAnonymous: true };
+      const popupGoogleUser = { uid: 'google-uid-2', isAnonymous: false };
+      assert.equal(pickSettledPopupUser(staleAnonUser, popupGoogleUser).uid, 'google-uid-2');
+
+      const freshGoogleCurrentUser = { uid: 'google-uid-2', isAnonymous: false };
+      assert.equal(
+        pickSettledPopupUser(freshGoogleCurrentUser, popupGoogleUser),
+        freshGoogleCurrentUser
+      );
+
+      // Different non-anonymous UID falls back to popup candidateUser rather than stale currentUser
+      const otherCurrentUser = { uid: 'google-uid-old', isAnonymous: false };
+      assert.equal(pickSettledPopupUser(otherCurrentUser, popupGoogleUser).uid, 'google-uid-2');
+    },
+  },
+  {
+    name: 'completeGoogleSignInWithGuard completes sign-in when User.emailVerified is false but trusted Google context is verified, and keeps guest transition working',
+    run: async () => {
+      const googleUser = {
+        uid: 'google-verified-oidc-1',
+        isAnonymous: false,
+        emailVerified: false,
+        providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+      };
+      let ensuredUid = '';
+      let profileReady = false;
+      let invalidReason = '';
+
+      const ok = await completeGoogleSignInWithGuard({
+        resultUser: googleUser,
+        verificationContext: {
+          signInProvider: 'google.com',
+          tokenEmailVerified: false,
+          additionalProviderId: 'google.com',
+          additionalProfileEmailVerified: true,
+        },
+        prefLang: 'en',
+        prefMode: 'new',
+        isDeletionGuardActive: () => false,
+        isUidBlocked: () => false,
+        syncDeletionState: () => {},
+        ensureProfile: async (u) => {
+          ensuredUid = u.uid;
+        },
+        onProfileReady: () => {
+          profileReady = true;
+        },
+        onBlocked: () => {
+          throw new Error('should not block');
+        },
+        onInvalidAccount: (reason) => {
+          invalidReason = reason;
+        },
+      });
+
+      assert.equal(ok, true);
+      assert.equal(ensuredUid, 'google-verified-oidc-1');
+      assert.equal(profileReady, true);
+      assert.equal(invalidReason, '');
+
+      // Guest session remains classified as guest when not upgraded
+      assert.equal(
+        classifyAuthTransition({
+          prevUid: 'anon-1',
+          currentUid: 'anon-1',
+          wasGoogle: false,
+          isGoogleUser: false,
+          hasPendingGuestMigration: false,
+          deletionBlocking: false,
+        }),
+        'none'
+      );
+      // Guest upgrading to verified Google user preserves migration
+      assert.equal(
+        classifyAuthTransition({
+          prevUid: 'anon-1',
+          currentUid: googleUser.uid,
+          wasGoogle: false,
+          isGoogleUser: true,
+          hasPendingGuestMigration: true,
+          deletionBlocking: false,
+        }),
+        'guest-upgrade'
+      );
     },
   },
 ];

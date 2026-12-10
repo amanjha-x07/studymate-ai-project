@@ -9,6 +9,7 @@ import React, {
 import type { FirebaseError } from 'firebase/app';
 import {
   deleteUser,
+  getAdditionalUserInfo,
   getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
@@ -18,6 +19,7 @@ import {
   signInWithPopup,
   signOut,
   type User,
+  type UserCredential,
 } from 'firebase/auth';
 import type { LanguageCode, LearningModeId } from '../types/study';
 import {
@@ -64,6 +66,17 @@ interface AuthSnapshot {
   isAnonymous: boolean;
   emailVerified: boolean;
   hasGoogleProvider: boolean;
+  tokenEmailVerified?: boolean;
+  tokenSignInProvider?: string | null;
+  additionalProviderId?: string | null;
+  additionalProfileEmailVerified?: boolean;
+}
+
+export interface GoogleVerificationContext {
+  signInProvider?: string | null;
+  tokenEmailVerified?: boolean;
+  additionalProviderId?: string | null;
+  additionalProfileEmailVerified?: boolean;
 }
 
 interface AuthContextValue {
@@ -99,24 +112,81 @@ function hasGoogleProviderInfo(
   );
 }
 
-function isVerifiedGoogleAccountUser(
-  firebaseUser: Pick<User, 'isAnonymous' | 'emailVerified' | 'providerData'> | null | undefined
+export function isVerifiedGoogleAccountUser(
+  firebaseUser: Pick<User, 'isAnonymous' | 'emailVerified' | 'providerData'> | null | undefined,
+  context?: GoogleVerificationContext | null
 ): boolean {
-  return Boolean(
-    firebaseUser &&
-      !firebaseUser.isAnonymous &&
-      firebaseUser.emailVerified &&
-      hasGoogleProviderInfo(firebaseUser)
-  );
+  if (!firebaseUser || firebaseUser.isAnonymous) {
+    return false;
+  }
+  if (context?.signInProvider === 'anonymous') {
+    return false;
+  }
+  if (!hasGoogleProviderInfo(firebaseUser)) {
+    return false;
+  }
+
+  // Never bypass email verification when the active sign-in provider is Email/Password.
+  if (context?.signInProvider === 'password') {
+    return Boolean(firebaseUser.emailVerified || context.tokenEmailVerified === true);
+  }
+
+  if (firebaseUser.emailVerified || context?.tokenEmailVerified === true) {
+    return true;
+  }
+
+  // Firebase User.emailVerified can be false on some Google-authenticated accounts
+  // (e.g., linked/multi-provider or accounts:lookup responses). Trust Google sign-in
+  // only when the signed Firebase token or Google OIDC profile confirms google.com
+  // and Google OIDC has not explicitly marked email_verified as false.
+  if (
+    context?.additionalProviderId === 'google.com' &&
+    context?.additionalProfileEmailVerified === true
+  ) {
+    return true;
+  }
+
+  if (
+    context?.signInProvider === 'google.com' &&
+    context?.additionalProfileEmailVerified !== false
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
-function toAuthSnapshot(firebaseUser: User | null): AuthSnapshot | null {
+export function pickSettledPopupUser<
+  TUser extends Pick<User, 'uid' | 'isAnonymous'>
+>(currentUser: TUser | null | undefined, candidateUser: TUser): TUser {
+  if (currentUser && !currentUser.isAnonymous && currentUser.uid === candidateUser.uid) {
+    return currentUser;
+  }
+  return candidateUser;
+}
+
+function toAuthSnapshot(
+  firebaseUser: User | null,
+  context?: GoogleVerificationContext | null
+): AuthSnapshot | null {
   if (!firebaseUser) return null;
   return {
     uid: firebaseUser.uid,
     isAnonymous: Boolean(firebaseUser.isAnonymous),
     emailVerified: Boolean(firebaseUser.emailVerified),
     hasGoogleProvider: hasGoogleProviderInfo(firebaseUser),
+    ...(context?.tokenEmailVerified !== undefined
+      ? { tokenEmailVerified: context.tokenEmailVerified }
+      : {}),
+    ...(context?.signInProvider !== undefined
+      ? { tokenSignInProvider: context.signInProvider }
+      : {}),
+    ...(context?.additionalProviderId !== undefined
+      ? { additionalProviderId: context.additionalProviderId }
+      : {}),
+    ...(context?.additionalProfileEmailVerified !== undefined
+      ? { additionalProfileEmailVerified: context.additionalProfileEmailVerified }
+      : {}),
   };
 }
 
@@ -182,6 +252,7 @@ const DELETION_BLOCKED_SIGN_IN_MESSAGE =
 
 export interface GoogleSignInCompletionDeps {
   resultUser: Pick<User, 'uid' | 'isAnonymous' | 'emailVerified' | 'providerData'>;
+  verificationContext?: GoogleVerificationContext | null;
   prefLang: LanguageCode;
   prefMode: LearningModeId;
   isDeletionGuardActive: () => boolean;
@@ -216,7 +287,7 @@ export async function completeGoogleSignInWithGuard(
     return false;
   }
 
-  if (!deps.resultUser.emailVerified) {
+  if (!isVerifiedGoogleAccountUser(deps.resultUser, deps.verificationContext)) {
     deps.onInvalidAccount?.(
       'Your Google account email is not verified. Please use a verified Google account or continue in Guest Mode.'
     );
@@ -265,6 +336,7 @@ export const AuthProvider: React.FC<{
   const signInInFlightRef = useRef<Promise<boolean> | null>(null);
   const isSigningInRef = useRef(false);
   const profileSyncInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const verificationContextByUidRef = useRef<Map<string, GoogleVerificationContext>>(new Map());
   const redirectResolvedRef = useRef(false);
   const deletionGuardActiveRef = useRef(false);
   const activeUidRef = useRef<string | null>(null);
@@ -279,9 +351,21 @@ export const AuthProvider: React.FC<{
   const isGuest = Boolean(authSnapshot?.isAnonymous);
   const isGoogleUser = Boolean(
     authSnapshot &&
-      !authSnapshot.isAnonymous &&
-      authSnapshot.emailVerified &&
-      authSnapshot.hasGoogleProvider
+      isVerifiedGoogleAccountUser(
+        {
+          isAnonymous: authSnapshot.isAnonymous,
+          emailVerified: authSnapshot.emailVerified,
+          providerData: authSnapshot.hasGoogleProvider
+            ? ([{ providerId: 'google.com' }] as User['providerData'])
+            : ([] as User['providerData']),
+        },
+        {
+          signInProvider: authSnapshot.tokenSignInProvider,
+          tokenEmailVerified: authSnapshot.tokenEmailVerified,
+          additionalProviderId: authSnapshot.additionalProviderId,
+          additionalProfileEmailVerified: authSnapshot.additionalProfileEmailVerified,
+        }
+      )
   );
   const isDeletionGuardActive =
     accountDeletionStatus === 'reauthenticating' ||
@@ -291,13 +375,82 @@ export const AuthProvider: React.FC<{
     accountDeletionStatus === 'partial-auth-error' ||
     (authSnapshot ? isAccountWriteBlocked(authSnapshot.uid) : false);
 
+  const inspectGoogleVerificationContext = useCallback(
+    async (
+      targetUser: User,
+      credentialResult?: UserCredential | null,
+      forceTokenRefresh = false
+    ): Promise<GoogleVerificationContext> => {
+      const existing = verificationContextByUidRef.current.get(targetUser.uid);
+      const additionalInfo = credentialResult
+        ? getAdditionalUserInfo(credentialResult)
+        : null;
+      const additionalProfile =
+        additionalInfo?.profile && typeof additionalInfo.profile === 'object'
+          ? (additionalInfo.profile as Record<string, unknown>)
+          : null;
+      const additionalProfileEmailVerified =
+        typeof additionalProfile?.email_verified === 'boolean'
+          ? additionalProfile.email_verified
+          : existing?.additionalProfileEmailVerified;
+
+      const tokenResult = await targetUser
+        .getIdTokenResult(forceTokenRefresh)
+        .catch(() =>
+          forceTokenRefresh ? targetUser.getIdTokenResult(false).catch(() => null) : null
+        );
+      const firebaseClaims =
+        tokenResult?.claims?.firebase && typeof tokenResult.claims.firebase === 'object'
+          ? (tokenResult.claims.firebase as Record<string, unknown>)
+          : null;
+      const tokenSignInProvider =
+        typeof tokenResult?.signInProvider === 'string'
+          ? tokenResult.signInProvider
+          : typeof firebaseClaims?.sign_in_provider === 'string'
+            ? firebaseClaims.sign_in_provider
+            : existing?.signInProvider ?? null;
+      const tokenEmailVerified =
+        typeof tokenResult?.claims?.email_verified === 'boolean'
+          ? tokenResult.claims.email_verified
+          : existing?.tokenEmailVerified;
+      const additionalProviderId =
+        additionalInfo?.providerId ??
+        credentialResult?.providerId ??
+        existing?.additionalProviderId ??
+        null;
+
+      const nextContext: GoogleVerificationContext = {
+        signInProvider: tokenSignInProvider,
+        tokenEmailVerified,
+        additionalProviderId,
+        additionalProfileEmailVerified,
+      };
+      verificationContextByUidRef.current.set(targetUser.uid, nextContext);
+      return nextContext;
+    },
+    []
+  );
+
   const syncUserProfileOnce = useCallback(
-    (targetUser: User, prefLang: LanguageCode, prefMode: LearningModeId): Promise<void> => {
+    (
+      targetUser: User,
+      prefLang: LanguageCode,
+      prefMode: LearningModeId,
+      trustedGoogleSession?: boolean
+    ): Promise<void> => {
       const existing = profileSyncInFlightRef.current.get(targetUser.uid);
       if (existing) {
         return existing;
       }
-      const promise = ensureUserProfile(targetUser, prefLang, prefMode).finally(() => {
+      const isTrusted =
+        trustedGoogleSession ??
+        isVerifiedGoogleAccountUser(
+          targetUser,
+          verificationContextByUidRef.current.get(targetUser.uid)
+        );
+      const promise = ensureUserProfile(targetUser, prefLang, prefMode, undefined, {
+        trustedGoogleSession: isTrusted,
+      }).finally(() => {
         profileSyncInFlightRef.current.delete(targetUser.uid);
       });
       profileSyncInFlightRef.current.set(targetUser.uid, promise);
@@ -457,21 +610,35 @@ export const AuthProvider: React.FC<{
         return false;
       }
 
+      const cachedContext = verificationContextByUidRef.current.get(firebaseUser.uid) ?? null;
       activeUidRef.current = firebaseUser.uid;
       setUser(firebaseUser);
-      setAuthSnapshot(toAuthSnapshot(firebaseUser));
+      setAuthSnapshot(toAuthSnapshot(firebaseUser, cachedContext));
       if (markAuthReady) {
         setAuthReady(true);
       }
       syncDeletionStateForUid(firebaseUser.uid);
 
+      const verifiedGoogleNow = isVerifiedGoogleAccountUser(firebaseUser, cachedContext);
+
       if (
         firebaseUser.isAnonymous ||
-        !firebaseUser.emailVerified ||
+        !verifiedGoogleNow ||
         deletionGuardActiveRef.current ||
         isAccountWriteBlocked(firebaseUser.uid)
       ) {
         setProfileReady(false);
+      }
+
+      if (
+        !firebaseUser.isAnonymous &&
+        hasGoogleProviderInfo(firebaseUser) &&
+        !verifiedGoogleNow
+      ) {
+        void inspectGoogleVerificationContext(firebaseUser, null, false).then((resolvedCtx) => {
+          if (!mounted || activeUidRef.current !== firebaseUser.uid) return;
+          setAuthSnapshot(toAuthSnapshot(firebaseUser, resolvedCtx));
+        });
       }
       return true;
     };
@@ -537,7 +704,13 @@ export const AuthProvider: React.FC<{
       redirectResolvedRef.current = true;
 
       if (outcome.status === 'signed-in') {
-        const settledOutcomeUser = auth.currentUser ?? outcome.user;
+        const settledOutcomeUser = pickSettledPopupUser(auth.currentUser, outcome.user);
+        const outcomeVerificationCtx = await inspectGoogleVerificationContext(
+          settledOutcomeUser,
+          null,
+          false
+        );
+        if (!mounted) return;
         setAuthError(null);
         setRedirectAuthErrorPending(false);
         const allowed = applySignedInUserState(settledOutcomeUser, true);
@@ -547,12 +720,19 @@ export const AuthProvider: React.FC<{
         try {
           await completeGoogleSignInWithGuard({
             resultUser: settledOutcomeUser,
+            verificationContext: outcomeVerificationCtx,
             prefLang: latestLanguageRef.current,
             prefMode: latestLearningModeRef.current,
             isDeletionGuardActive: () =>
               deletionGuardActiveRef.current || isAccountDeletionInProgress(),
             syncDeletionState: syncDeletionStateForUid,
-            ensureProfile: (u, lang, mode) => syncUserProfileOnce(u as User, lang, mode),
+            ensureProfile: (u, lang, mode) =>
+              syncUserProfileOnce(
+                u as User,
+                lang,
+                mode,
+                isVerifiedGoogleAccountUser(u, outcomeVerificationCtx)
+              ),
             onProfileReady: () => {
               if (mounted) setProfileReady(true);
             },
@@ -622,15 +802,19 @@ export const AuthProvider: React.FC<{
       mounted = false;
       unsubscribe();
     };
-  }, [startAnonymousSession, syncDeletionStateForUid, syncUserProfileOnce]);
+  }, [
+    inspectGoogleVerificationContext,
+    startAnonymousSession,
+    syncDeletionStateForUid,
+    syncUserProfileOnce,
+  ]);
 
   useEffect(() => {
     if (
       !authReady ||
       !user ||
       isGuest ||
-      !user.emailVerified ||
-      !hasGoogleProviderInfo(user) ||
+      !isGoogleUser ||
       isSigningInRef.current ||
       isDeletionGuardActive ||
       deletionGuardActiveRef.current ||
@@ -643,7 +827,7 @@ export const AuthProvider: React.FC<{
     }
 
     let cancelled = false;
-    void syncUserProfileOnce(user, language, learningMode)
+    void syncUserProfileOnce(user, language, learningMode, isGoogleUser)
       .then(() => {
         if (!cancelled && !deletionGuardActiveRef.current && !isAccountWriteBlocked(user.uid)) {
           setProfileReady(true);
@@ -670,6 +854,8 @@ export const AuthProvider: React.FC<{
     isGoogleUser,
     authSnapshot?.emailVerified,
     authSnapshot?.hasGoogleProvider,
+    authSnapshot?.tokenEmailVerified,
+    authSnapshot?.tokenSignInProvider,
     language,
     learningMode,
     isDeletionGuardActive,
@@ -694,7 +880,8 @@ export const AuthProvider: React.FC<{
 
     // Keep a valid verified account. Replace only an unverified non-guest
     // session when the user explicitly continues with typed Guest Mode use.
-    if (current && current.emailVerified) {
+    const cachedContext = current ? verificationContextByUidRef.current.get(current.uid) : null;
+    if (current && (current.emailVerified || isVerifiedGoogleAccountUser(current, cachedContext))) {
       return true;
     }
 
@@ -739,30 +926,74 @@ export const AuthProvider: React.FC<{
       const attemptPromise = (async (): Promise<boolean> => {
         try {
           const current = auth.currentUser;
+          const currentCachedCtx = current
+            ? verificationContextByUidRef.current.get(current.uid)
+            : null;
           let candidateUser: User;
+          let popupResult: UserCredential | null = null;
 
-          if (current && isVerifiedGoogleAccountUser(current)) {
+          if (current && isVerifiedGoogleAccountUser(current, currentCachedCtx)) {
             candidateUser = current;
           } else {
             // Always use signInWithPopup as the primary sign-in method inside the user click
             // gesture. Guest-to-Google chat & mastery migration is handled by StudyWorkspace.
-            const popupResult = await signInWithPopup(auth, googleProvider);
+            popupResult = await signInWithPopup(auth, googleProvider);
             candidateUser = popupResult.user;
           }
 
           clearPendingGoogleRedirectSnapshot();
 
-          // Reload user & refresh ID token so emailVerified and providerData are current
-          await candidateUser.reload().catch(() => undefined);
-          await candidateUser.getIdToken(true).catch(() => undefined);
+          // Reload user & inspect ID token claims + AdditionalUserInfo without ever trusting a stale anonymous user
+          await candidateUser.reload().catch((reloadErr: unknown) => {
+            const reloadCode = getFirebaseAuthErrorCode(reloadErr);
+            console.warn(
+              '[StudyMate Auth] Post-popup user.reload() failed; continuing with popup user.',
+              reloadCode ? { code: reloadCode } : undefined
+            );
+          });
 
-          const settledUser = auth.currentUser ?? candidateUser;
+          const settledUser = pickSettledPopupUser(auth.currentUser, candidateUser);
+          const verificationContext = await inspectGoogleVerificationContext(
+            settledUser,
+            popupResult,
+            true
+          );
 
-          if (!isVerifiedGoogleAccountUser(settledUser)) {
+          const providerIds = Array.isArray(settledUser.providerData)
+            ? settledUser.providerData
+                .map((info) => info?.providerId)
+                .filter((id): id is string => typeof id === 'string' && id.length > 0)
+            : [];
+
+          console.info('[StudyMate Auth] Google sign-in settled', {
+            matchesCurrentUser: Boolean(
+              auth.currentUser && auth.currentUser.uid === candidateUser.uid
+            ),
+            currentUserIsAnonymous: auth.currentUser?.isAnonymous ?? null,
+            settledIsAnonymous: settledUser.isAnonymous,
+            userEmailVerified: settledUser.emailVerified,
+            providerIds,
+            tokenSignInProvider: verificationContext.signInProvider ?? null,
+            tokenEmailVerified: verificationContext.tokenEmailVerified ?? null,
+            additionalProviderId: verificationContext.additionalProviderId ?? null,
+            additionalProfileEmailVerified:
+              verificationContext.additionalProfileEmailVerified ?? null,
+          });
+
+          if (!isVerifiedGoogleAccountUser(settledUser, verificationContext)) {
             const invalidMessage =
               settledUser.isAnonymous || !hasGoogleProviderInfo(settledUser)
                 ? 'Google sign-in did not complete with a Google account. Please tap Sign In with Google again.'
                 : 'Your Google account email is not verified. Please use a verified Google account or continue in Guest Mode.';
+            console.warn('[StudyMate Auth] Google sign-in rejected after verification check', {
+              settledIsAnonymous: settledUser.isAnonymous,
+              hasGoogleProvider: hasGoogleProviderInfo(settledUser),
+              userEmailVerified: settledUser.emailVerified,
+              tokenSignInProvider: verificationContext.signInProvider ?? null,
+              tokenEmailVerified: verificationContext.tokenEmailVerified ?? null,
+              additionalProfileEmailVerified:
+                verificationContext.additionalProfileEmailVerified ?? null,
+            });
             setProfileReady(false);
             setAuthError(invalidMessage);
             return false;
@@ -770,16 +1001,18 @@ export const AuthProvider: React.FC<{
 
           activeUidRef.current = settledUser.uid;
           setUser(settledUser);
-          setAuthSnapshot(toAuthSnapshot(settledUser));
+          setAuthSnapshot(toAuthSnapshot(settledUser, verificationContext));
           setAuthReady(true);
 
           return await completeGoogleSignInWithGuard({
             resultUser: settledUser,
+            verificationContext,
             prefLang,
             prefMode,
             isDeletionGuardActive: () => deletionGuardActiveRef.current || isAccountDeletionInProgress(),
             syncDeletionState: syncDeletionStateForUid,
-            ensureProfile: (u, lang, mode) => syncUserProfileOnce(u as User, lang, mode),
+            ensureProfile: (u, lang, mode) =>
+              syncUserProfileOnce(u as User, lang, mode, true),
             onProfileReady: () => setProfileReady(true),
             onBlocked: () => setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE),
             onInvalidAccount: (reason) => {
@@ -797,6 +1030,8 @@ export const AuthProvider: React.FC<{
             setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE);
             return false;
           }
+          const code = getFirebaseAuthErrorCode(err);
+          console.warn('[StudyMate Auth] Google popup sign-in failed', code ? { code } : undefined);
           setAuthError(formatAuthError(err));
           return false;
         } finally {
@@ -807,7 +1042,9 @@ export const AuthProvider: React.FC<{
           if (finalUser && !hasAccountFullyDeleted(finalUser.uid)) {
             activeUidRef.current = finalUser.uid;
             setUser(finalUser);
-            setAuthSnapshot(toAuthSnapshot(finalUser));
+            setAuthSnapshot(
+              toAuthSnapshot(finalUser, verificationContextByUidRef.current.get(finalUser.uid))
+            );
             setAuthReady(true);
           }
         }
@@ -816,7 +1053,7 @@ export const AuthProvider: React.FC<{
       signInInFlightRef.current = attemptPromise;
       return attemptPromise;
     },
-    [syncDeletionStateForUid, syncUserProfileOnce]
+    [inspectGoogleVerificationContext, syncDeletionStateForUid, syncUserProfileOnce]
   );
 
   const signOutUser = useCallback(async (): Promise<boolean> => {
@@ -827,6 +1064,7 @@ export const AuthProvider: React.FC<{
       await signOut(auth);
       activeUidRef.current = null;
       anonInitAttemptedRef.current = false;
+      verificationContextByUidRef.current.clear();
       setProfileReady(false);
       setUser(null);
       setAuthSnapshot(null);
@@ -890,6 +1128,7 @@ export const AuthProvider: React.FC<{
 
     if (outcome.status === 'deleted') {
       deletionGuardActiveRef.current = false;
+      verificationContextByUidRef.current.clear();
       setProfileReady(false);
       setAccountDeletionStatus('idle');
       setAccountDeletionError(null);

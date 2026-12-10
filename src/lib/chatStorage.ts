@@ -189,9 +189,16 @@ export async function ensureUserProfile(
   user: User,
   preferredLanguage: LanguageCode,
   preferredMode: LearningModeId,
-  port?: UserProfileWritePort
+  port?: UserProfileWritePort,
+  options?: { trustedGoogleSession?: boolean }
 ): Promise<void> {
-  if (!user.emailVerified || !user.email) return;
+  const hasGoogleProvider =
+    Array.isArray(user.providerData) &&
+    user.providerData.some((info) => info?.providerId === 'google.com');
+  const isVerifiedOrTrustedGoogle =
+    Boolean(user.emailVerified) ||
+    Boolean(options?.trustedGoogleSession && !user.isAnonymous && hasGoogleProvider);
+  if (!isVerifiedOrTrustedGoogle || !user.email) return;
   const uid = assertValidId(user.uid, 'user');
   assertAccountWritesAllowed(uid);
   const userPath = `users/${uid}`;
