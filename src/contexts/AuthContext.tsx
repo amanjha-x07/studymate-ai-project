@@ -417,10 +417,12 @@ export const AuthProvider: React.FC<{
           : typeof firebaseClaims?.sign_in_provider === 'string'
             ? firebaseClaims.sign_in_provider
             : existing?.signInProvider ?? null;
-      const tokenEmailVerified =
-        typeof tokenResult?.claims?.email_verified === 'boolean'
-          ? tokenResult.claims.email_verified
-          : existing?.tokenEmailVerified;
+      // A successfully fetched Firebase ID token is authoritative. Missing or
+      // malformed email_verified must fail closed instead of falling back to cached
+      // or provider-profile metadata that the backend will not accept.
+      const tokenEmailVerified = tokenResult
+        ? tokenResult.claims?.email_verified === true
+        : existing?.tokenEmailVerified;
       const additionalProviderId =
         additionalInfo?.providerId ??
         credentialResult?.providerId ??
