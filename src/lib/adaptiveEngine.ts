@@ -45,15 +45,18 @@ export const DIFFICULTY_META: Record<
   },
 };
 
-export function getDifficultyLabel(level: DifficultyLevel): DifficultyLabel {
-  return DIFFICULTY_META[level].label;
+export function clampDifficultyLevel(raw: number): DifficultyLevel {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 1) return 1;
+  const rounded = Math.round(num);
+  if (rounded <= 1) return 1;
+  if (rounded === 2) return 2;
+  if (rounded === 3) return 3;
+  return 4;
 }
 
-export function clampDifficultyLevel(raw: number): DifficultyLevel {
-  if (raw <= 1) return 1;
-  if (raw === 2) return 2;
-  if (raw === 3) return 3;
-  return 4;
+export function getDifficultyLabel(level: DifficultyLevel | number): DifficultyLabel {
+  return DIFFICULTY_META[clampDifficultyLevel(level)].label;
 }
 
 function stableHash(input: string): string {
@@ -478,7 +481,7 @@ export function selectNextConceptTarget(params: {
   };
 }
 
-const GUEST_MASTERY_STORAGE_KEY = 'studymate_guest_concept_mastery_v1';
+export const GUEST_MASTERY_STORAGE_KEY = 'studymate_guest_concept_mastery_v1';
 
 export function loadGuestConceptMastery(): ConceptPerformance[] {
   try {
@@ -487,10 +490,63 @@ export function loadGuestConceptMastery(): ConceptPerformance[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is ConceptPerformance =>
-        Boolean(item && typeof item === 'object' && typeof (item as ConceptPerformance).conceptKey === 'string')
-    );
+    const sanitized: ConceptPerformance[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<ConceptPerformance>;
+      const conceptKey = typeof rec.conceptKey === 'string' ? rec.conceptKey.trim() : '';
+      const conceptName = typeof rec.conceptName === 'string' ? rec.conceptName.trim() : '';
+      const subjectTopic = typeof rec.subjectTopic === 'string' ? rec.subjectTopic.trim() : '';
+      if (!conceptKey || !conceptName || !subjectTopic) continue;
+
+      const masteryScore =
+        typeof rec.masteryScore === 'number' && Number.isFinite(rec.masteryScore)
+          ? Math.max(0, Math.min(100, Math.round(rec.masteryScore)))
+          : 50;
+      const attempts =
+        typeof rec.attempts === 'number' && Number.isFinite(rec.attempts) && rec.attempts >= 0
+          ? Math.floor(rec.attempts)
+          : 0;
+      const rawCorrect =
+        typeof rec.correctCount === 'number' &&
+        Number.isFinite(rec.correctCount) &&
+        rec.correctCount >= 0
+          ? Math.floor(rec.correctCount)
+          : 0;
+      const correctCount = Math.min(attempts, rawCorrect);
+      const streak =
+        typeof rec.streak === 'number' && Number.isFinite(rec.streak) && rec.streak >= 0
+          ? Math.floor(rec.streak)
+          : 0;
+      const recentOutcomes = Array.isArray(rec.recentOutcomes)
+        ? rec.recentOutcomes.filter((x): x is boolean => typeof x === 'boolean').slice(-10)
+        : [];
+      const lastAdjustment =
+        rec.lastAdjustment === 'up' || rec.lastAdjustment === 'down' || rec.lastAdjustment === 'steady'
+          ? rec.lastAdjustment
+          : 'steady';
+      const updatedAtMs =
+        typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+          ? rec.updatedAtMs
+          : Date.now();
+
+      sanitized.push({
+        conceptKey,
+        conceptName,
+        subjectTopic,
+        masteryScore,
+        difficultyLevel: clampDifficultyLevel(Number(rec.difficultyLevel ?? 2)),
+        attempts,
+        correctCount,
+        streak,
+        recentOutcomes,
+        lastAdjustment,
+        lastAdjustmentReason:
+          typeof rec.lastAdjustmentReason === 'string' ? rec.lastAdjustmentReason : '',
+        updatedAtMs,
+      });
+    }
+    return sanitized;
   } catch {
     return [];
   }

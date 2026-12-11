@@ -57,6 +57,7 @@ export const MasteryRadarChart: React.FC<MasteryRadarChartProps> = ({
 
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const transitionMs = prefersReducedMotion ? 0 : 280;
 
@@ -211,10 +212,13 @@ export const MasteryRadarChart: React.FC<MasteryRadarChartProps> = ({
         .radius(() => 0)
         .curve(d3.curveLinearClosed);
 
+      const safeScore = (score: number) =>
+        Number.isFinite(score) ? Math.max(4, Math.min(100, score)) : 50;
+
       const valueLine = d3
         .lineRadial<RadarAxisItem>()
         .angle((_, i) => i * angleSlice)
-        .radius((d) => radialScale(Math.max(4, Math.min(100, d.masteryScore))))
+        .radius((d) => radialScale(safeScore(d.masteryScore)))
         .curve(d3.curveLinearClosed);
 
       const areaPath = shapeGroup
@@ -238,7 +242,10 @@ export const MasteryRadarChart: React.FC<MasteryRadarChartProps> = ({
     } else if (count === 2) {
       const pts = items.map((d, i) => {
         const angle = i * angleSlice - Math.PI / 2;
-        const r = radialScale(d.masteryScore);
+        const score = Number.isFinite(d.masteryScore)
+          ? Math.max(0, Math.min(100, d.masteryScore))
+          : 50;
+        const r = radialScale(score);
         return [r * Math.cos(angle), r * Math.sin(angle)] as [number, number];
       });
       shapeGroup
@@ -257,11 +264,14 @@ export const MasteryRadarChart: React.FC<MasteryRadarChartProps> = ({
 
     items.forEach((item, i) => {
       const angle = i * angleSlice - Math.PI / 2;
-      const r = radialScale(Math.max(4, Math.min(100, item.masteryScore)));
+      const safeScore = Number.isFinite(item.masteryScore)
+        ? Math.max(4, Math.min(100, item.masteryScore))
+        : 50;
+      const r = radialScale(safeScore);
       const x = r * Math.cos(angle);
       const y = r * Math.sin(angle);
       const isSelected = item.id === selectedId;
-      const color = getTierColor(item.masteryScore);
+      const color = getTierColor(safeScore);
 
       const pointGroup = dotsGroup
         .append('g')

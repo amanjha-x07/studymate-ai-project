@@ -19,26 +19,36 @@ export function computeQuizScore(
   selectedAnswers: Record<number, number>,
   submitted: boolean
 ): QuizScoreSummary {
-  const totalQuestions = questions.length;
-  const answeredCount = questions.reduce(
-    (acc, _q, idx) =>
-      typeof selectedAnswers[idx] === 'number' &&
-      Number.isInteger(selectedAnswers[idx]) &&
-      selectedAnswers[idx] >= 0 &&
-      selectedAnswers[idx] < questions[idx].options.length
+  const safeQuestions = Array.isArray(questions) ? questions : [];
+  const totalQuestions = safeQuestions.length;
+  const answeredCount = safeQuestions.reduce(
+    (acc, q, idx) => {
+      const optionCount = Array.isArray(q?.options) ? q.options.length : 0;
+      const choice = selectedAnswers[idx];
+      return typeof choice === 'number' &&
+        Number.isInteger(choice) &&
+        choice >= 0 &&
+        choice < optionCount
         ? acc + 1
-        : acc,
+        : acc;
+    },
     0
   );
   const allAnswered = answeredCount === totalQuestions && totalQuestions > 0;
 
-  const results = questions.map((q, idx) => {
+  const results = safeQuestions.map((q, idx) => {
+    const optionCount = Array.isArray(q?.options) ? q.options.length : 0;
     const selectedIndex = selectedAnswers[idx];
-    const isCorrect = submitted && selectedIndex === q.correctIndex;
+    const hasValidChoice =
+      typeof selectedIndex === 'number' &&
+      Number.isInteger(selectedIndex) &&
+      selectedIndex >= 0 &&
+      selectedIndex < optionCount;
+    const isCorrect = submitted && hasValidChoice && selectedIndex === q?.correctIndex;
     return {
-      questionId: q.id,
+      questionId: q?.id ?? idx + 1,
       selectedIndex,
-      correctIndex: q.correctIndex,
+      correctIndex: q?.correctIndex ?? -1,
       isCorrect,
     };
   });

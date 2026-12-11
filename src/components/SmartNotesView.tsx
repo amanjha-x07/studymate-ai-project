@@ -446,14 +446,14 @@ export const SmartNotesView: React.FC<SmartNotesViewProps> = ({
       data.overview || '',
       '',
       ...sections.flatMap((section, idx) => [
-        `## ${idx + 1}. ${section.heading}`,
-        section.summary,
-        ...section.bullets.map((b) => `- ${b}`),
-        `Example: ${section.example}`,
+        `## ${idx + 1}. ${section.heading || `Section ${idx + 1}`}`,
+        section.summary || '',
+        ...(Array.isArray(section.bullets) ? section.bullets : []).map((b) => `- ${b}`),
+        `Example: ${section.example || ''}`,
         '',
       ]),
       '## Key Definitions',
-      ...keyDefinitions.map((d) => `- ${d.term}: ${d.definition}`),
+      ...keyDefinitions.map((d) => `- ${d?.term || ''}: ${d?.definition || ''}`),
       '',
       '## Quick Review Checklist',
       ...quickReviewChecklist.map((c) => `[ ] ${c}`),
@@ -825,7 +825,9 @@ export const SmartNotesView: React.FC<SmartNotesViewProps> = ({
 
       {/* Structured Sections */}
       <section aria-label="Revision sections" className="space-y-8">
-        {sections.map((section, idx) => (
+        {sections.map((section, idx) => {
+          const bullets = Array.isArray(section?.bullets) ? section.bullets : [];
+          return (
           <div
             key={idx}
             className="smart-notes-section-block space-y-4 border-b border-slate-100 pb-8 last:border-b-0 last:pb-0"
@@ -838,18 +840,18 @@ export const SmartNotesView: React.FC<SmartNotesViewProps> = ({
                 {String(idx + 1).padStart(2, '0')}.
               </span>
               <h2 className="font-display text-xl font-semibold text-slate-900">
-                {section.heading}
+                {section?.heading || `Section ${idx + 1}`}
               </h2>
             </div>
 
             <NotesRichContent
-              text={section.summary}
+              text={section?.summary || ''}
               keyPrefix={`sec-sum-${idx}`}
               paragraphClassName="max-w-3xl whitespace-pre-line text-sm leading-relaxed text-slate-600 sm:text-base"
             />
 
             <ul className="space-y-2 text-sm leading-relaxed text-slate-800 sm:text-base">
-              {section.bullets.map((bullet, bIdx) => (
+              {bullets.map((bullet, bIdx) => (
                 <li key={bIdx} className="flex items-start gap-2.5">
                   <span
                     aria-hidden="true"
@@ -860,16 +862,19 @@ export const SmartNotesView: React.FC<SmartNotesViewProps> = ({
               ))}
             </ul>
 
-            <div className="smart-notes-example space-y-2 rounded-xl border border-violet-200/80 bg-violet-50/50 p-4 text-sm leading-relaxed text-slate-800">
-              <div className="font-semibold text-violet-900">Example:</div>
-              <NotesRichContent
-                text={section.example}
-                keyPrefix={`sec-ex-${idx}`}
-                paragraphClassName="whitespace-pre-line text-sm leading-relaxed text-slate-800"
-              />
-            </div>
+            {section?.example && (
+              <div className="smart-notes-example space-y-2 rounded-xl border border-violet-200/80 bg-violet-50/50 p-4 text-sm leading-relaxed text-slate-800">
+                <div className="font-semibold text-violet-900">Example:</div>
+                <NotesRichContent
+                  text={section.example}
+                  keyPrefix={`sec-ex-${idx}`}
+                  paragraphClassName="whitespace-pre-line text-sm leading-relaxed text-slate-800"
+                />
+              </div>
+            )}
           </div>
-        ))}
+          );
+        })}
       </section>
 
       {/* Key Definitions */}

@@ -22,6 +22,7 @@ import {
 import {
   aggregateTopicMastery,
   applyAnswerOutcome,
+  clampDifficultyLevel,
   createInitialConceptPerformance,
   DIFFICULTY_META,
   getCanonicalConceptsForTopic,
@@ -55,6 +56,8 @@ interface AdaptivePracticeViewProps {
   language: LanguageCode;
   masteryRecords: ConceptPerformance[];
   isSignedIn: boolean;
+  authReady?: boolean;
+  isDeletionBlocked?: boolean;
   canCallApi?: boolean;
   onEnsureGuestSession?: (options?: { recoverIfNeeded?: boolean }) => Promise<boolean>;
   onQuotaUpdated?: (quota: DailyQuotaSummary) => void;
@@ -72,6 +75,8 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
   language,
   masteryRecords,
   isSignedIn,
+  authReady = true,
+  isDeletionBlocked = false,
   canCallApi = true,
   onEnsureGuestSession,
   onQuotaUpdated,
@@ -94,6 +99,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
 
   const [loadingQuestion, setLoadingQuestion] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isAuthError, setIsAuthError] = useState(false);
 
   const [sessionAnswered, setSessionAnswered] = useState(0);
   const [sessionCorrect, setSessionCorrect] = useState(0);
@@ -121,7 +127,8 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const activeRequestIdRef = useRef<number>(0);
   const isFetchingRef = useRef<boolean>(false);
-  const wasAuthBlockedRef = useRef<boolean>(false);
+  const pendingInitialFetchRef = useRef<boolean>(false);
+  const initialBootstrapAttemptedRef = useRef<boolean>(false);
 
   useEffect(() => {
     return () => {
@@ -136,7 +143,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     const normCurrent = topic.trim().toLowerCase();
     const normResolved = resolvedTopic.trim().toLowerCase();
     return masteryRecords.filter((r) => {
-      const t = r.subjectTopic.trim().toLowerCase();
+      const t = (r.subjectTopic || '').trim().toLowerCase();
       return t === normCurrent || t === normResolved;
     });
   }, [masteryRecords, topic, resolvedTopic]);
@@ -152,21 +159,23 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     >();
 
     for (const c of availableConcepts) {
+      const cname = (c.name || '').trim().toLowerCase();
+      if (!cname) continue;
       const existing =
         topicRecords.find(
-          (r) => r.conceptName.trim().toLowerCase() === c.name.trim().toLowerCase()
+          (r) => (r.conceptName || '').trim().toLowerCase() === cname
         ) ?? createInitialConceptPerformance(resolvedTopic || topic, c.name, 2);
 
-      map.set(c.name.trim().toLowerCase(), {
+      map.set(cname, {
         conceptName: c.name,
-        description: c.description,
+        description: c.description || '',
         record: existing,
       });
     }
 
     for (const r of topicRecords) {
-      const key = r.conceptName.trim().toLowerCase();
-      if (!map.has(key)) {
+      const key = (r.conceptName || '').trim().toLowerCase();
+      if (key && !map.has(key)) {
         map.set(key, {
           conceptName: r.conceptName,
           description: '',
@@ -295,9 +304,10 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
       const testedPool = opts?.overrideTestedConcepts ?? sessionTestedConcepts;
       const streakPool = opts?.overrideStreak ?? sessionStreak;
       const pin = opts?.overridePinned !== undefined ? opts.overridePinned : pinnedConcept;
+      const effectiveSubject = opts?.overrideTopic ? targetTopic : resolvedTopic || targetTopic;
 
       const decision = selectNextConceptTarget({
-        subjectTopic: resolvedTopic || targetTopic,
+        subjectTopic: effectiveSubject,
         availableConcepts: conceptsPool,
         masteryRecords: recordsPool,
         lastConceptName: lastConceptRef.current,
@@ -310,25 +320,33 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
 
       isFetchingRef.current = true;
       activeFetchTopicRef.current = targetTopic;
+      pendingInitialFetchRef.current = false;
       setLoadingQuestion(true);
       setError(null);
+      setIsAuthError(false);
       setSelectedOption(null);
       setSubmitted(false);
       setShowHint(false);
 
       try {
+        if (isDeletionBlocked) {
+          throw new AuthRequiredError(
+            'Account deletion is in progress or incomplete for this account. Open Study Preferences to finish deletion or sign out.'
+          );
+        }
+
         const statsPayload = recordsPool
           .filter((r) => {
-            const t = r.subjectTopic.trim().toLowerCase();
+            const t = (r.subjectTopic || '').trim().toLowerCase();
             return (
               t === targetTopic.toLowerCase() ||
-              t === (resolvedTopic || '').trim().toLowerCase()
+              (!opts?.overrideTopic && t === (resolvedTopic || '').trim().toLowerCase())
             );
           })
           .map((r) => ({
             conceptName: r.conceptName,
             masteryScore: r.masteryScore,
-            difficultyLevel: r.difficultyLevel,
+            difficultyLevel: clampDifficultyLevel(r.difficultyLevel),
             attempts: r.attempts,
             correctCount: r.correctCount,
           }));
@@ -345,6 +363,10 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
             );
           }
           alreadyAttemptedRecovery = true;
+        } else if (!canCallApi) {
+          throw new AuthRequiredError(
+            'Unable to verify your session right now. Please tap Retry or sign in with Google.'
+          );
         }
 
         const payload = await runWithGuestSessionRecovery(
@@ -393,10 +415,10 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
           return;
         }
 
-        wasAuthBlockedRef.current = false;
+        setIsAuthError(false);
         setResolvedTopic(payload.subjectTopic || targetTopic);
         setDetectedLanguage(payload.detectedLanguage);
-        setAvailableConcepts(payload.availableConcepts || []);
+        setAvailableConcepts(Array.isArray(payload.availableConcepts) ? payload.availableConcepts : []);
         setCurrentQuestion(payload.question);
         setSelectionReason(
           conceptsPool.length > 0 || pin
@@ -412,12 +434,12 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
             {
               question: payload.question.question,
               conceptName: payload.question.conceptName,
-              difficultyLevel: payload.question.difficultyLevel,
+              difficultyLevel: clampDifficultyLevel(payload.question.difficultyLevel),
             },
           ].slice(-24)
         );
         setSessionTestedConcepts((prev) => {
-          const nextName = payload.question.conceptName.trim();
+          const nextName = (payload.question.conceptName || '').trim();
           if (
             !nextName ||
             prev.some((c) => c.toLowerCase() === nextName.toLowerCase())
@@ -437,7 +459,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
         if (isQuotaLimitError(err) && err.quota) {
           onQuotaUpdated?.(err.quota);
         }
-        wasAuthBlockedRef.current = isAuthRequiredError(err);
+        setIsAuthError(isAuthRequiredError(err));
         setError(
           formatUserFacingError(
             err,
@@ -466,6 +488,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
       resolvedTopic,
       language,
       isSignedIn,
+      isDeletionBlocked,
       canCallApi,
       onEnsureGuestSession,
       onQuotaUpdated,
@@ -487,15 +510,18 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     activeFetchAbortRef.current?.abort();
     activeFetchAbortRef.current = null;
     isFetchingRef.current = false;
+    pendingInitialFetchRef.current = false;
+    initialBootstrapAttemptedRef.current = false;
     setLoadingQuestion(false);
     setError(null);
+    setIsAuthError(false);
 
     const cleaned = topic.trim();
     if (!cleaned) return;
 
     const canonicalConcepts = getCanonicalConceptsForTopic(cleaned);
     const trackedConcepts: ConceptInfo[] = masteryRecords
-      .filter((r) => r.subjectTopic.trim().toLowerCase() === cleaned.toLowerCase())
+      .filter((r) => (r.subjectTopic || '').trim().toLowerCase() === cleaned.toLowerCase())
       .map((r) => ({
         name: r.conceptName,
         description: `Tracked mastery: ${r.masteryScore}%`,
@@ -507,7 +533,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     }
     for (const c of trackedConcepts) {
       const key = c.name.trim().toLowerCase();
-      if (!conceptMap.has(key)) {
+      if (key && !conceptMap.has(key)) {
         conceptMap.set(key, c);
       }
     }
@@ -529,6 +555,19 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     lastIncorrectRef.current = false;
     consecutiveSameRef.current = 0;
 
+    if (isDeletionBlocked) {
+      setIsAuthError(true);
+      setError(
+        'Account deletion is in progress or incomplete for this account. Open Study Preferences to finish deletion or sign out.'
+      );
+      return;
+    }
+
+    if (!authReady) {
+      pendingInitialFetchRef.current = true;
+      return;
+    }
+
     if (canCallApi) {
       void fetchNextQuestion({
         overrideTopic: cleaned,
@@ -540,19 +579,64 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
         overrideStreak: 0,
         overridePinned: undefined,
       });
+    } else if (!isSignedIn && onEnsureGuestSession) {
+      initialBootstrapAttemptedRef.current = true;
+      void fetchNextQuestion({
+        overrideTopic: cleaned,
+        overrideConcepts: seededConcepts,
+        overrideRecords: masteryRecords,
+        overrideRecent: [],
+        overrideHistory: [],
+        overrideTestedConcepts: [],
+        overrideStreak: 0,
+        overridePinned: undefined,
+      });
     } else {
-      wasAuthBlockedRef.current = true;
+      setIsAuthError(true);
+      setError('Unable to start your session. Please tap Retry or sign in with Google.');
     }
     // Only trigger fresh session initialization when topic changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [topic]);
 
+  // Run the deferred initial fetch once Firebase auth finishes hydrating (never loops after errors)
   useEffect(() => {
-    if (canCallApi && wasAuthBlockedRef.current && !currentQuestion && !loadingQuestion) {
-      wasAuthBlockedRef.current = false;
-      void fetchNextQuestion();
+    if (!pendingInitialFetchRef.current || !authReady || currentQuestion || loadingQuestion) {
+      return;
     }
-  }, [canCallApi, currentQuestion, loadingQuestion, fetchNextQuestion]);
+    pendingInitialFetchRef.current = false;
+
+    if (isDeletionBlocked) {
+      setIsAuthError(true);
+      setError(
+        'Account deletion is in progress or incomplete for this account. Open Study Preferences to finish deletion or sign out.'
+      );
+      return;
+    }
+
+    if (canCallApi) {
+      void fetchNextQuestion();
+      return;
+    }
+
+    if (!isSignedIn && !initialBootstrapAttemptedRef.current && onEnsureGuestSession) {
+      initialBootstrapAttemptedRef.current = true;
+      void fetchNextQuestion();
+      return;
+    }
+
+    setIsAuthError(true);
+    setError('Unable to start your session. Please tap Retry or sign in with Google.');
+  }, [
+    authReady,
+    canCallApi,
+    isSignedIn,
+    isDeletionBlocked,
+    currentQuestion,
+    loadingQuestion,
+    fetchNextQuestion,
+    onEnsureGuestSession,
+  ]);
 
   const handleCheckAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -654,8 +738,10 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
     consecutiveSameRef.current = 0;
   };
 
-  const currentDiffLevel: DifficultyLevel = currentQuestion?.difficultyLevel ?? 2;
-  const currentDiffMeta = DIFFICULTY_META[currentDiffLevel];
+  const currentDiffLevel: DifficultyLevel = clampDifficultyLevel(
+    currentQuestion?.difficultyLevel ?? 2
+  );
+  const currentDiffMeta = DIFFICULTY_META[currentDiffLevel] ?? DIFFICULTY_META[2];
 
   return (
     <section
@@ -799,7 +885,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
             </div>
           )}
 
-          {loadingQuestion && !currentQuestion ? (
+          {(loadingQuestion || !authReady) && !currentQuestion && !error ? (
             <div
               role="status"
               aria-live="polite"
@@ -812,14 +898,16 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
               <p className="mt-1 text-sm text-slate-600">
                 Mapping concepts and matching difficulty to your current mastery...
               </p>
-              <button
-                type="button"
-                onClick={handleCancelFetch}
-                className="mt-5 inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Cancel</span>
-              </button>
+              {loadingQuestion && (
+                <button
+                  type="button"
+                  onClick={handleCancelFetch}
+                  className="mt-5 inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+              )}
             </div>
           ) : error ? (
             <div
@@ -834,7 +922,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                   </h2>
                   <p className="text-sm leading-relaxed text-rose-900">{error}</p>
                   <div className="flex flex-wrap items-center gap-2.5">
-                    {!isSignedIn && wasAuthBlockedRef.current && (
+                    {!isSignedIn && isAuthError && (
                       <button
                         type="button"
                         onClick={() => onOpenAuth('signin')}
@@ -924,7 +1012,8 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
 
               {/* Answer Options */}
               <div className="grid grid-cols-1 gap-2.5">
-                {currentQuestion.options.map((option, optIdx) => {
+                {(Array.isArray(currentQuestion.options) ? currentQuestion.options : []).map(
+                  (option, optIdx) => {
                   const isSelected = selectedOption === optIdx;
                   const isCorrectOpt = currentQuestion.correctIndex === optIdx;
 
@@ -1061,7 +1150,24 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                 </div>
               )}
             </form>
-          ) : null}
+          ) : (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white px-6 py-16 text-center">
+              <h2 className="font-display text-lg font-semibold text-slate-900">
+                Ready for Adaptive Practice
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Load a difficulty-calibrated question on {resolvedTopic || topic}.
+              </p>
+              <button
+                type="button"
+                onClick={() => void fetchNextQuestion()}
+                className="mt-5 inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700"
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                <span>Start Practice</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Right: Concept Performance & Mastery Tracker */}
@@ -1112,11 +1218,12 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                 </div>
               ) : (
                 mergedConceptRows.map(({ conceptName, description, record }) => {
-                  const diffMeta = DIFFICULTY_META[record.difficultyLevel];
+                  const safeDiff = clampDifficultyLevel(record.difficultyLevel);
+                  const diffMeta = DIFFICULTY_META[safeDiff] ?? DIFFICULTY_META[2];
                   const isFocused =
                     pinnedConcept?.toLowerCase() === conceptName.toLowerCase();
                   const isActiveTarget =
-                    currentQuestion?.conceptName.toLowerCase() === conceptName.toLowerCase();
+                    (currentQuestion?.conceptName || '').toLowerCase() === conceptName.toLowerCase();
 
                   return (
                     <div
@@ -1189,7 +1296,7 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
                         </button>
                       </div>
 
-                      {record.recentOutcomes.length > 0 && (
+                      {Array.isArray(record.recentOutcomes) && record.recentOutcomes.length > 0 && (
                         <div
                           className="mt-2 flex items-center gap-1"
                           aria-label="Recent attempt outcomes"
@@ -1215,7 +1322,8 @@ export const AdaptivePracticeView: React.FC<AdaptivePracticeViewProps> = ({
               </div>
             ) : (
               masteryRecords.map((rec) => {
-                const diffMeta = DIFFICULTY_META[rec.difficultyLevel];
+                const safeRecDiff = clampDifficultyLevel(rec.difficultyLevel);
+                const diffMeta = DIFFICULTY_META[safeRecDiff] ?? DIFFICULTY_META[2];
                 return (
                   <div
                     key={rec.conceptKey}

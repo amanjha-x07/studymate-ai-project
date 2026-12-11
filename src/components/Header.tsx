@@ -1,12 +1,12 @@
 import React from 'react';
 import {
   ArrowLeft,
-  BookOpen,
   LogIn,
   PanelLeft,
   SquarePen,
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
+import { StudyMateLogo } from './StudyMateLogo';
 
 interface HeaderProps {
   title?: string;
@@ -66,11 +66,7 @@ export const Header: React.FC<HeaderProps> = ({
             onClick={onNewChat}
             className="flex min-w-0 items-center gap-2 rounded-xl px-1.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
-            {!sidebarOpen && (
-              <span className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-violet-600 text-white lg:flex">
-                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-              </span>
-            )}
+            <StudyMateLogo size="xs" className={sidebarOpen ? 'lg:hidden' : ''} />
             <span className="truncate font-display text-sm font-bold tracking-tight text-slate-900 sm:text-base">
               {title || 'StudyMate AI'}
             </span>

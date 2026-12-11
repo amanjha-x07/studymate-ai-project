@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
-  BookOpen,
   Check,
   Copy,
   ImagePlus,
@@ -25,6 +24,7 @@ import { MarkdownText } from './MarkdownText';
 import { QuizView } from './QuizView';
 import { SmartNotesView } from './SmartNotesView';
 import { SolveView } from './SolveView';
+import { StudyMateLogo } from './StudyMateLogo';
 
 interface ConversationStreamProps {
   messages: ChatMessage[];
@@ -118,7 +118,11 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    try {
+      bottomRef.current?.scrollIntoView?.({ behavior: 'smooth' });
+    } catch {
+      // Ignore scrollIntoView errors in restricted webviews
+    }
   }, [messages.length, isSending, error]);
 
   // Clear stale edit state if chat changes or sending starts
@@ -429,9 +433,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = ({
           // Conversational / reopened text response
           return (
             <div key={msg.id} className="flex items-start gap-3 sm:gap-4">
-              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-violet-600 text-white">
-                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-              </span>
+              <StudyMateLogo size="xs" className="mt-0.5" />
               <div className="min-w-0 flex-1">
                 <MarkdownText text={msg.text} />
                 <CopyReplyButton text={msg.text} />

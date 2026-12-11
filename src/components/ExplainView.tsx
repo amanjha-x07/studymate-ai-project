@@ -48,8 +48,11 @@ function extractFallbackGlossary(data: ExplainResponse): GlossaryItem[] {
   };
 
   // Extract explicit "Term: explanation" patterns from takeaways and core prose
-  const prosePool = [...data.keyTakeaways, ...data.coreExplanation.split(/\n+/)];
+  const safeTakeaways = Array.isArray(data?.keyTakeaways) ? data.keyTakeaways : [];
+  const safeCore = typeof data?.coreExplanation === 'string' ? data.coreExplanation : '';
+  const prosePool = [...safeTakeaways, ...safeCore.split(/\n+/)];
   for (const line of prosePool) {
+    if (typeof line !== 'string') continue;
     const match = line.match(/^([A-Za-z0-9\u00C0-\u024F\s/()-]{2,48}):\s+(.{12,})$/);
     if (match) {
       addItem(match[1], match[2]);
@@ -57,11 +60,14 @@ function extractFallbackGlossary(data: ExplainResponse): GlossaryItem[] {
   }
 
   // Fallback to step concepts if still fewer than 3 terms
+  const safeSteps = Array.isArray(data?.steps) ? data.steps : [];
   if (items.length < 3) {
-    for (const step of data.steps) {
+    for (const step of safeSteps) {
       if (items.length >= 5) break;
-      const firstSentence = step.detail.split(/(?<=[.!?])\s+/)[0] || step.detail;
-      addItem(step.heading, firstSentence);
+      const detail = typeof step?.detail === 'string' ? step.detail : '';
+      const heading = typeof step?.heading === 'string' ? step.heading : '';
+      const firstSentence = detail.split(/(?<=[.!?])\s+/)[0] || detail;
+      addItem(heading, firstSentence);
     }
   }
 
@@ -164,11 +170,16 @@ export const ExplainView: React.FC<ExplainViewProps> = ({
 
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    glossarySectionRef.current?.scrollIntoView({
-      behavior: prefersReducedMotion ? 'auto' : 'smooth',
-      block: 'nearest',
-    });
+    try {
+      glossarySectionRef.current?.scrollIntoView?.({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+      });
+    } catch {
+      // Ignore scrollIntoView errors in restricted webviews
+    }
   };
 
   // Safe inline term matcher: builds React nodes without HTML string injection
@@ -277,32 +288,38 @@ export const ExplainView: React.FC<ExplainViewProps> = ({
           </h2>
         </div>
         <p className="max-w-3xl whitespace-pre-line text-base leading-relaxed text-slate-700">
-          {renderTextWithGlossaryLinks(data.coreExplanation)}
+          {renderTextWithGlossaryLinks(data.coreExplanation || '')}
         </p>
       </section>
 
       {/* Real-World Example */}
-      <section
-        aria-labelledby="explain-example-heading"
-        className="rounded-xl border border-blue-200/80 bg-blue-50/50 p-5 sm:p-6"
-      >
-        <div className="flex items-center gap-2.5">
-          <Lightbulb className="h-5 w-5 shrink-0 text-blue-700" aria-hidden="true" />
-          <h2
-            id="explain-example-heading"
-            className="font-display text-lg font-semibold text-slate-900"
-          >
-            Real-World Example: {data.realWorldExample.title}
-          </h2>
-        </div>
-        <p className="mt-3 whitespace-pre-line text-base leading-relaxed text-slate-800">
-          {data.realWorldExample.scenario}
-        </p>
-        <p className="mt-3 whitespace-pre-line border-t border-blue-200/70 pt-3 text-sm leading-relaxed text-slate-700">
-          <span className="font-semibold text-blue-900">How it connects: </span>
-          {data.realWorldExample.connection}
-        </p>
-      </section>
+      {data.realWorldExample && (
+        <section
+          aria-labelledby="explain-example-heading"
+          className="rounded-xl border border-blue-200/80 bg-blue-50/50 p-5 sm:p-6"
+        >
+          <div className="flex items-center gap-2.5">
+            <Lightbulb className="h-5 w-5 shrink-0 text-blue-700" aria-hidden="true" />
+            <h2
+              id="explain-example-heading"
+              className="font-display text-lg font-semibold text-slate-900"
+            >
+              Real-World Example: {data.realWorldExample.title || 'In Practice'}
+            </h2>
+          </div>
+          {data.realWorldExample.scenario && (
+            <p className="mt-3 whitespace-pre-line text-base leading-relaxed text-slate-800">
+              {data.realWorldExample.scenario}
+            </p>
+          )}
+          {data.realWorldExample.connection && (
+            <p className="mt-3 whitespace-pre-line border-t border-blue-200/70 pt-3 text-sm leading-relaxed text-slate-700">
+              <span className="font-semibold text-blue-900">How it connects: </span>
+              {data.realWorldExample.connection}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* Step-by-Step Concept Breakdown */}
       <section aria-labelledby="explain-steps-heading" className="space-y-4">
@@ -310,9 +327,9 @@ export const ExplainView: React.FC<ExplainViewProps> = ({
           Step-by-Step Breakdown
         </h2>
         <ol className="space-y-4">
-          {data.steps.map((step, index) => (
+          {(Array.isArray(data.steps) ? data.steps : []).map((step, index) => (
             <li
-              key={`${step.stepNumber}-${index}`}
+              key={`${step.stepNumber ?? index}-${index}`}
               className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50/50 p-5 sm:flex-row sm:items-start sm:gap-5"
             >
               <span
@@ -323,10 +340,10 @@ export const ExplainView: React.FC<ExplainViewProps> = ({
               </span>
               <div className="space-y-1.5">
                 <h3 className="font-display text-base font-semibold text-slate-900">
-                  {step.heading}
+                  {step.heading || `Step ${index + 1}`}
                 </h3>
                 <p className="whitespace-pre-line text-sm leading-relaxed text-slate-700 sm:text-base">
-                  {renderTextWithGlossaryLinks(step.detail)}
+                  {renderTextWithGlossaryLinks(step.detail || '')}
                 </p>
               </div>
             </li>
@@ -668,7 +685,7 @@ export const ExplainView: React.FC<ExplainViewProps> = ({
           Key Takeaways
         </h2>
         <ul className="mt-3 space-y-2.5">
-          {data.keyTakeaways.map((item, idx) => (
+          {(Array.isArray(data.keyTakeaways) ? data.keyTakeaways : []).map((item, idx) => (
             <li
               key={idx}
               className="flex items-start gap-2.5 text-sm leading-relaxed text-slate-700 sm:text-base"

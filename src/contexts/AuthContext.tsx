@@ -126,6 +126,13 @@ export function isVerifiedGoogleAccountUser(
     return false;
   }
 
+  // Backend studySecurity.ts and firestore.rules require decoded.email_verified === true
+  // for all non-anonymous sessions. Never accept a user whose active ID token explicitly
+  // reports email_verified === false even if cached User or OIDC metadata differs.
+  if (context?.tokenEmailVerified === false) {
+    return false;
+  }
+
   // Never bypass email verification when the active sign-in provider is Email/Password.
   if (context?.signInProvider === 'password') {
     return Boolean(firebaseUser.emailVerified || context.tokenEmailVerified === true);
@@ -138,7 +145,7 @@ export function isVerifiedGoogleAccountUser(
   // Firebase User.emailVerified can be false on some Google-authenticated accounts
   // (e.g., linked/multi-provider or accounts:lookup responses). Trust Google sign-in
   // only when the signed Firebase token or Google OIDC profile confirms google.com
-  // and Google OIDC has not explicitly marked email_verified as false.
+  // and neither the ID token nor Google OIDC marked email_verified as false.
   if (
     context?.additionalProviderId === 'google.com' &&
     context?.additionalProfileEmailVerified === true
@@ -634,12 +641,33 @@ export const AuthProvider: React.FC<{
       if (
         !firebaseUser.isAnonymous &&
         hasGoogleProviderInfo(firebaseUser) &&
-        !verifiedGoogleNow
+        cachedContext?.tokenEmailVerified !== true
       ) {
-        void inspectGoogleVerificationContext(firebaseUser, null, false).then((resolvedCtx) => {
+        void (async () => {
+          await firebaseUser.reload?.().catch(() => undefined);
+          const resolvedCtx = await inspectGoogleVerificationContext(firebaseUser, null, true);
           if (!mounted || activeUidRef.current !== firebaseUser.uid) return;
           setAuthSnapshot(toAuthSnapshot(firebaseUser, resolvedCtx));
-        });
+          if (
+            !isVerifiedGoogleAccountUser(firebaseUser, resolvedCtx) &&
+            !isSigningInRef.current &&
+            !signInInFlightRef.current &&
+            !isAccountDeletionInProgress()
+          ) {
+            console.warn(
+              '[StudyMate Auth] Restored non-anonymous session lacked verified token claim; signing out.'
+            );
+            verificationContextByUidRef.current.delete(firebaseUser.uid);
+            activeUidRef.current = null;
+            setProfileReady(false);
+            setUser(null);
+            setAuthSnapshot(null);
+            setAuthError(
+              'Your Google account email is not verified. Please use a verified Google account or continue in Guest Mode.'
+            );
+            void signOut(auth).catch(() => undefined);
+          }
+        })();
       }
       return true;
     };
@@ -745,9 +773,14 @@ export const AuthProvider: React.FC<{
             },
             onInvalidAccount: (reason) => {
               if (mounted) {
+                verificationContextByUidRef.current.delete(settledOutcomeUser.uid);
+                activeUidRef.current = null;
                 setProfileReady(false);
+                setUser(null);
+                setAuthSnapshot(null);
                 setAuthError(reason);
                 setRedirectAuthErrorPending(true);
+                void signOut(auth).catch(() => undefined);
               }
             },
           });
@@ -888,7 +921,7 @@ export const AuthProvider: React.FC<{
       if (
         current &&
         !current.isAnonymous &&
-        (current.emailVerified || isVerifiedGoogleAccountUser(current, cachedContext))
+        isVerifiedGoogleAccountUser(current, cachedContext)
       ) {
         return true;
       }
@@ -1016,7 +1049,12 @@ export const AuthProvider: React.FC<{
               additionalProfileEmailVerified:
                 verificationContext.additionalProfileEmailVerified ?? null,
             });
+            verificationContextByUidRef.current.delete(settledUser.uid);
+            await signOut(auth).catch(() => undefined);
+            activeUidRef.current = null;
             setProfileReady(false);
+            setUser(null);
+            setAuthSnapshot(null);
             setAuthError(invalidMessage);
             return false;
           }
@@ -1038,8 +1076,13 @@ export const AuthProvider: React.FC<{
             onProfileReady: () => setProfileReady(true),
             onBlocked: () => setAuthError(DELETION_BLOCKED_SIGN_IN_MESSAGE),
             onInvalidAccount: (reason) => {
+              verificationContextByUidRef.current.delete(settledUser.uid);
+              activeUidRef.current = null;
               setProfileReady(false);
+              setUser(null);
+              setAuthSnapshot(null);
               setAuthError(reason);
+              void signOut(auth).catch(() => undefined);
             },
           });
         } catch (err: unknown) {
@@ -1062,12 +1105,21 @@ export const AuthProvider: React.FC<{
           setAuthBusy(false);
           const finalUser = auth.currentUser;
           if (finalUser && !hasAccountFullyDeleted(finalUser.uid)) {
-            activeUidRef.current = finalUser.uid;
-            setUser(finalUser);
-            setAuthSnapshot(
-              toAuthSnapshot(finalUser, verificationContextByUidRef.current.get(finalUser.uid))
-            );
-            setAuthReady(true);
+            const finalCtx = verificationContextByUidRef.current.get(finalUser.uid) ?? null;
+            if (
+              finalUser.isAnonymous ||
+              isVerifiedGoogleAccountUser(finalUser, finalCtx)
+            ) {
+              activeUidRef.current = finalUser.uid;
+              setUser(finalUser);
+              setAuthSnapshot(toAuthSnapshot(finalUser, finalCtx));
+              setAuthReady(true);
+            } else {
+              activeUidRef.current = null;
+              setProfileReady(false);
+              setUser(null);
+              setAuthSnapshot(null);
+            }
           }
         }
       })();

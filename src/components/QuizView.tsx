@@ -34,13 +34,15 @@ export const QuizView: React.FC<QuizViewProps> = ({
     setSubmitted(false);
   }, [data]);
 
+  const questions = Array.isArray(data?.questions) ? data.questions : [];
+
   const {
     totalQuestions,
     answeredCount,
     allAnswered,
     correctCount,
     percentage,
-  } = computeQuizScore(data.questions, selectedAnswers, submitted);
+  } = computeQuizScore(questions, selectedAnswers, submitted);
 
   const handleSelectOption = (questionIndex: number, optionIndex: number) => {
     if (submitted) return;
@@ -51,13 +53,21 @@ export const QuizView: React.FC<QuizViewProps> = ({
     e.preventDefault();
     if (!allAnswered) return;
     setSubmitted(true);
-    containerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    try {
+      containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    } catch {
+      // Ignore scrollIntoView errors in restricted webviews
+    }
   };
 
   const handleRetake = () => {
     setSelectedAnswers({});
     setSubmitted(false);
-    containerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    try {
+      containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    } catch {
+      // Ignore scrollIntoView errors in restricted webviews
+    }
   };
 
   return (
@@ -165,13 +175,14 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
       {/* Questions Form */}
       <form onSubmit={handleSubmitQuiz} className="space-y-6">
-        {data.questions.map((q, qIdx) => {
+        {questions.map((q, qIdx) => {
           const chosen = selectedAnswers[qIdx];
           const isCorrect = submitted && chosen === q.correctIndex;
+          const options = Array.isArray(q?.options) ? q.options : [];
 
           return (
             <fieldset
-              key={q.id}
+              key={q.id ?? qIdx}
               className="rounded-xl border border-slate-200 bg-slate-50/40 p-5 sm:p-6"
             >
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -205,7 +216,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
               </div>
 
               <div className="mt-4 grid grid-cols-1 gap-2.5">
-                {q.options.map((option, optIdx) => {
+                {options.map((option, optIdx) => {
                   const isSelected = chosen === optIdx;
                   const isCorrectOption = q.correctIndex === optIdx;
 

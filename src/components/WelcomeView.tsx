@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen } from 'lucide-react';
+import { StudyMateLogo } from './StudyMateLogo';
 
 interface WelcomeViewProps {
   onSelectPrompt: (prompt: string) => void;
@@ -19,9 +19,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
 }) => {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col items-center justify-center px-4 py-8 text-center sm:px-6">
-      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-violet-600 text-white shadow-sm">
-        <BookOpen className="h-6 w-6" aria-hidden="true" />
-      </div>
+      <StudyMateLogo size="lg" className="shadow-sm" />
 
       <h1 className="mt-5 font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-4xl text-balance">
         StudyMate AI

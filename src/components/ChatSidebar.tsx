@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  BookOpen,
   Check,
   Loader2,
   LogIn,
@@ -17,6 +16,7 @@ import {
 import type { User as FirebaseUser } from 'firebase/auth';
 import type { DailyQuotaSummary, SavedChatSession } from '../types/study';
 import { formatUserFacingError } from '../utils/networkError';
+import { StudyMateLogo } from './StudyMateLogo';
 
 interface ChatSidebarProps {
   isSignedIn: boolean;
@@ -156,9 +156,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       {/* Top Bar */}
       <div className="flex h-14 shrink-0 items-center justify-between px-3.5">
         <div className="flex items-center gap-2.5">
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-violet-600 text-white">
-            <BookOpen className="h-4 w-4" aria-hidden="true" />
-          </span>
+          <StudyMateLogo size="sm" />
           <span className="font-display text-sm font-bold tracking-tight text-slate-900">
             StudyMate AI
           </span>

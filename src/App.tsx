@@ -169,7 +169,7 @@ function serializeSolveForHistory(solved: SolveResponse): string {
       .filter(Boolean)
       .join('\n\n');
   }
-  const stepsSummary = (solved.steps || [])
+  const stepsSummary = (Array.isArray(solved.steps) ? solved.steps : [])
     .map(
       (s) =>
         `${s.stage ? `[${s.stage}] ` : ''}${s.stepNumber}. ${s.title}\n${s.work ? `${s.work}\n` : ''}${s.explanation}`
@@ -177,8 +177,8 @@ function serializeSolveForHistory(solved: SolveResponse): string {
     .join('\n\n');
 
   return [
-    `**Question:** ${solved.detectedQuestion}`,
-    `**Final Answer:** ${solved.finalAnswer}`,
+    `**Question:** ${solved.detectedQuestion || ''}`,
+    `**Final Answer:** ${solved.finalAnswer || ''}`,
     solved.methodSummary ? `**Method:** ${solved.methodSummary}` : '',
     stepsSummary ? `**Steps:**\n${stepsSummary}` : '',
     solved.verificationDetails ? `**Verification:** ${solved.verificationDetails}` : '',
@@ -189,17 +189,19 @@ function serializeSolveForHistory(solved: SolveResponse): string {
 }
 
 function serializeExplainForHistory(explained: ExplainResponse): string {
-  const stepsSummary = (explained.steps || [])
+  const stepsSummary = (Array.isArray(explained.steps) ? explained.steps : [])
     .map((s) => `${s.stepNumber}. **${s.heading}:** ${s.detail}`)
     .join('\n');
-  const takeaways = (explained.keyTakeaways || []).map((t) => `- ${t}`).join('\n');
+  const takeaways = (Array.isArray(explained.keyTakeaways) ? explained.keyTakeaways : [])
+    .map((t) => `- ${t}`)
+    .join('\n');
 
   return [
-    `### ${explained.title}`,
-    explained.summary,
-    explained.coreExplanation,
+    `### ${explained.title || ''}`,
+    explained.summary || '',
+    explained.coreExplanation || '',
     explained.realWorldExample
-      ? `**Example (${explained.realWorldExample.title}):** ${explained.realWorldExample.scenario}`
+      ? `**Example (${explained.realWorldExample.title || ''}):** ${explained.realWorldExample.scenario || ''}`
       : '',
     stepsSummary ? `**Step-by-Step:**\n${stepsSummary}` : '',
     takeaways ? `**Key Takeaways:**\n${takeaways}` : '',
@@ -209,21 +211,24 @@ function serializeExplainForHistory(explained: ExplainResponse): string {
 }
 
 function serializeNotesForHistory(notes: SmartNotesResponse): string {
-  const sectionsSummary = (notes.sections || [])
+  const sectionsSummary = (Array.isArray(notes.sections) ? notes.sections : [])
     .map(
       (sec, idx) =>
-        `${idx + 1}. **${sec.heading}**\n${sec.summary}\n${(sec.bullets || [])
+        `${idx + 1}. **${sec.heading || ''}**\n${sec.summary || ''}\n${(Array.isArray(sec.bullets)
+          ? sec.bullets
+          : []
+        )
           .map((b) => `- ${b}`)
           .join('\n')}`
     )
     .join('\n\n');
-  const defs = (notes.keyDefinitions || [])
+  const defs = (Array.isArray(notes.keyDefinitions) ? notes.keyDefinitions : [])
     .map((d) => `- **${d.term}:** ${d.definition}`)
     .join('\n');
 
   return [
-    `### Smart Notes: ${notes.topicTitle}`,
-    notes.overview,
+    `### Smart Notes: ${notes.topicTitle || ''}`,
+    notes.overview || '',
     sectionsSummary,
     defs ? `**Key Definitions:**\n${defs}` : '',
   ]
@@ -232,10 +237,10 @@ function serializeNotesForHistory(notes: SmartNotesResponse): string {
 }
 
 function serializeQuizForHistory(quiz: QuizResponse): string {
-  const qLines = (quiz.questions || [])
+  const qLines = (Array.isArray(quiz.questions) ? quiz.questions : [])
     .map((q, idx) => `${idx + 1}. ${q.question}`)
     .join('\n');
-  return [`### Practice Quiz: ${quiz.topicTitle}`, qLines].filter(Boolean).join('\n\n');
+  return [`### Practice Quiz: ${quiz.topicTitle || ''}`, qLines].filter(Boolean).join('\n\n');
 }
 
 interface PendingRetryAction {
@@ -1598,7 +1603,20 @@ function StudyWorkspace({
     setPracticeTopic(defaultTopic);
     setPracticeTopicDraft(defaultTopic);
     setPracticeTopicError(null);
-  }, [lastTopicContext, activeChatTitle, masteryRecords]);
+    if (authReady && !deletionBlocking && (!user || (!isGuest && !isGoogleUser))) {
+      void ensureGuestSession();
+    }
+  }, [
+    lastTopicContext,
+    activeChatTitle,
+    masteryRecords,
+    authReady,
+    deletionBlocking,
+    user,
+    isGuest,
+    isGoogleUser,
+    ensureGuestSession,
+  ]);
 
   const handleOpenAuth = useCallback(
     (mode: AuthModalMode) => {
@@ -1853,7 +1871,9 @@ function StudyWorkspace({
                 language={language}
                 masteryRecords={masteryRecords}
                 isSignedIn={isGoogleUser}
-                canCallApi={Boolean(authReady && user && !deletionBlocking)}
+                authReady={authReady}
+                isDeletionBlocked={deletionBlocking}
+                canCallApi={Boolean(authReady && user && (isGuest || isGoogleUser) && !deletionBlocking)}
                 onEnsureGuestSession={async (opts) =>
                   opts?.recoverIfNeeded
                     ? recoverGuestSessionForRetry()

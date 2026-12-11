@@ -309,7 +309,7 @@ export const SolveView: React.FC<SolveViewProps> = ({
                 Question
               </h2>
               <div className="space-y-3">
-                {segmentSolveContent(data.detectedQuestion, {
+                {segmentSolveContent(data.detectedQuestion || '', {
                   detectUnfenced: true,
                   subjectHint: data.subjectArea,
                 }).map((seg, idx) =>
@@ -392,8 +392,8 @@ export const SolveView: React.FC<SolveViewProps> = ({
           </div>
 
           <ol className="space-y-4 sm:space-y-5">
-            {data.steps.map((step, index) => {
-              const prevStage = index > 0 ? data.steps[index - 1]?.stage : undefined;
+            {(Array.isArray(data.steps) ? data.steps : []).map((step, index, stepsArr) => {
+              const prevStage = index > 0 ? stepsArr[index - 1]?.stage : undefined;
               const showStageHeading = Boolean(step.stage && step.stage !== prevStage);
               const stepNum = step.stepNumber || index + 1;
 
@@ -416,7 +416,7 @@ export const SolveView: React.FC<SolveViewProps> = ({
                       </span>
                       <div className="min-w-0 flex-1 space-y-3">
                         <h3 className="font-display text-base font-semibold leading-snug text-slate-900 sm:text-[17px]">
-                          {renderInlineFormatting(step.title, `step-title-${index}`)}
+                          {renderInlineFormatting(step.title || '', `step-title-${index}`)}
                         </h3>
 
                         {step.work && (
@@ -501,7 +501,7 @@ export const SolveView: React.FC<SolveViewProps> = ({
           </div>
 
           <div className="mt-3 space-y-3">
-            {segmentSolveContent(data.finalAnswer, {
+            {segmentSolveContent(data.finalAnswer || '', {
               detectUnfenced: true,
               subjectHint: data.subjectArea,
             }).map((seg, idx) =>

@@ -564,7 +564,8 @@ const tests: TestCase[] = [
         true
       );
 
-      // Explicitly unverified Google OIDC profile must still be rejected
+      // Explicitly unverified Google ID token must ALWAYS be rejected so client matches
+      // server studySecurity.ts and firestore.rules (even if OIDC profile or User differs)
       assert.equal(
         isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
           signInProvider: 'google.com',
@@ -572,6 +573,29 @@ const tests: TestCase[] = [
           additionalProviderId: 'google.com',
           additionalProfileEmailVerified: false,
         }),
+        false
+      );
+      assert.equal(
+        isVerifiedGoogleAccountUser(googleUserFalseEmailVerified, {
+          signInProvider: 'google.com',
+          tokenEmailVerified: false,
+          additionalProviderId: 'google.com',
+          additionalProfileEmailVerified: true,
+        }),
+        false
+      );
+      assert.equal(
+        isVerifiedGoogleAccountUser(
+          {
+            isAnonymous: false,
+            emailVerified: true,
+            providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+          },
+          {
+            signInProvider: 'google.com',
+            tokenEmailVerified: false,
+          }
+        ),
         false
       );
 
@@ -669,7 +693,7 @@ const tests: TestCase[] = [
         resultUser: googleUser,
         verificationContext: {
           signInProvider: 'google.com',
-          tokenEmailVerified: false,
+          tokenEmailVerified: true,
           additionalProviderId: 'google.com',
           additionalProfileEmailVerified: true,
         },
@@ -721,6 +745,30 @@ const tests: TestCase[] = [
         }),
         'guest-upgrade'
       );
+    },
+  },
+  {
+    name: 'AuthContext refreshes restored non-anonymous Google tokens and signs out rejected unverified sessions',
+    run: () => {
+      const authContextSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
+        'utf8'
+      );
+      const settingsModalSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/components/SettingsModal.tsx'),
+        'utf8'
+      );
+
+      // Restored Google sessions without confirmed tokenEmailVerified force reload + ID token refresh
+      assert.match(authContextSrc, /cachedContext\?\.tokenEmailVerified !== true/);
+      assert.match(authContextSrc, /inspectGoogleVerificationContext\(firebaseUser,\s*null,\s*true\)/);
+
+      // Rejected unverified sign-ins sign out and are never re-adopted in finally
+      assert.match(authContextSrc, /await signOut\(auth\)\.catch/);
+      assert.match(authContextSrc, /finalUser\.isAnonymous \|\|\s*isVerifiedGoogleAccountUser\(finalUser, finalCtx\)/);
+
+      // SettingsModal & AuthContext deletion guard remain strictly gated on verified non-anonymous users
+      assert.match(settingsModalSrc, /isGoogleUser && user && !user\.isAnonymous && user\.emailVerified/);
     },
   },
 ];

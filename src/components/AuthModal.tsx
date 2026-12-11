@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
-  BookOpen,
   CheckCircle2,
   Loader2,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { StudyMateLogo } from './StudyMateLogo';
 
 export type AuthModalMode = 'signin' | 'signup';
 
@@ -63,9 +63,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         {/* Top bar */}
         <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-violet-600 text-white">
-              <BookOpen className="h-4 w-4" aria-hidden="true" />
-            </span>
+            <StudyMateLogo size="sm" />
             <span className="font-display text-base font-bold text-slate-900">
               StudyMate AI Account
             </span>
