@@ -213,7 +213,11 @@ export const STUDY_PROXY_SAFE_REQUEST_HEADER = 'X-StudyMate-Proxy-Safe-Errors';
 export const STUDY_PROXY_SAFE_RESPONSE_HEADER = 'X-StudyMate-Proxy-Safe-Error';
 
 export interface ApiRequestDeps {
-  getCurrentUser?: () => { getIdToken: (forceRefresh?: boolean) => Promise<string> } | null;
+  getCurrentUser?: () => {
+    getIdToken: (forceRefresh?: boolean) => Promise<string>;
+    isAnonymous?: boolean;
+    reload?: () => Promise<void>;
+  } | null;
   fetchImpl?: typeof fetch;
   isOffline?: () => boolean;
   document?: Pick<Document, 'querySelectorAll'> | null;
@@ -643,6 +647,29 @@ async function requestApiJson<T>(
         throw new AuthRequiredError('Please refresh or sign in with Google to use StudyMate AI.');
       }
       response = await sendRequest(refreshedToken);
+    } else if (response.status === 403 && currentUser.isAnonymous !== true) {
+      if (externalSignal?.aborted || externalCancelled) {
+        throw new RequestCancelledError();
+      }
+      await currentUser.reload?.().catch(() => undefined);
+      let refreshedToken: string | null = null;
+      try {
+        refreshedToken = await currentUser.getIdToken(true);
+      } catch (refreshErr: unknown) {
+        if (isRequestCancelledError(refreshErr) || externalCancelled || externalSignal?.aborted) {
+          throw new RequestCancelledError();
+        }
+        if (isNetworkError(refreshErr) || refreshErr instanceof TypeError) {
+          throw new NetworkConnectionError(OFFLINE_ERROR_MESSAGE);
+        }
+        refreshedToken = null;
+      }
+      if (externalSignal?.aborted || externalCancelled) {
+        throw new RequestCancelledError();
+      }
+      if (refreshedToken && refreshedToken !== idToken) {
+        response = await sendRequest(refreshedToken);
+      }
     }
   } catch (err: unknown) {
     if (isRequestCancelledError(err) || externalCancelled || externalSignal?.aborted) {

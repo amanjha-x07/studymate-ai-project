@@ -348,6 +348,7 @@ export const AuthProvider: React.FC<{
   const redirectResolvedRef = useRef(false);
   const deletionGuardActiveRef = useRef(false);
   const activeUidRef = useRef<string | null>(null);
+  const hydrationNonceRef = useRef(0);
   const latestLanguageRef = useRef<LanguageCode>(language);
   const latestLearningModeRef = useRef<LearningModeId>(learningMode);
 
@@ -417,9 +418,8 @@ export const AuthProvider: React.FC<{
           : typeof firebaseClaims?.sign_in_provider === 'string'
             ? firebaseClaims.sign_in_provider
             : existing?.signInProvider ?? null;
-      // A successfully fetched Firebase ID token is authoritative. Missing or
-      // malformed email_verified must fail closed instead of falling back to cached
-      // or provider-profile metadata that the backend will not accept.
+      // When a Firebase ID token result is present, require exact boolean equality with true
+      // (matching server studySecurity.ts decoded.email_verified !== true and firestore.rules).
       const tokenEmailVerified = tokenResult
         ? tokenResult.claims?.email_verified === true
         : existing?.tokenEmailVerified;
@@ -606,6 +606,8 @@ export const AuthProvider: React.FC<{
     redirectResolvedRef.current = false;
 
     const applySignedInUserState = (firebaseUser: User, markAuthReady: boolean) => {
+      const hydrationNonce = ++hydrationNonceRef.current;
+
       if (hasAccountFullyDeleted(firebaseUser.uid)) {
         activeUidRef.current = null;
         deletionGuardActiveRef.current = true;
@@ -621,10 +623,15 @@ export const AuthProvider: React.FC<{
       }
 
       const cachedContext = verificationContextByUidRef.current.get(firebaseUser.uid) ?? null;
+      const needsGoogleTokenHydration =
+        !firebaseUser.isAnonymous &&
+        hasGoogleProviderInfo(firebaseUser) &&
+        cachedContext?.tokenEmailVerified !== true;
+
       activeUidRef.current = firebaseUser.uid;
       setUser(firebaseUser);
       setAuthSnapshot(toAuthSnapshot(firebaseUser, cachedContext));
-      if (markAuthReady) {
+      if (markAuthReady && !needsGoogleTokenHydration) {
         setAuthReady(true);
       }
       syncDeletionStateForUid(firebaseUser.uid);
@@ -640,34 +647,46 @@ export const AuthProvider: React.FC<{
         setProfileReady(false);
       }
 
-      if (
-        !firebaseUser.isAnonymous &&
-        hasGoogleProviderInfo(firebaseUser) &&
-        cachedContext?.tokenEmailVerified !== true
-      ) {
+      if (needsGoogleTokenHydration) {
         void (async () => {
-          await firebaseUser.reload?.().catch(() => undefined);
-          const resolvedCtx = await inspectGoogleVerificationContext(firebaseUser, null, true);
-          if (!mounted || activeUidRef.current !== firebaseUser.uid) return;
-          setAuthSnapshot(toAuthSnapshot(firebaseUser, resolvedCtx));
-          if (
-            !isVerifiedGoogleAccountUser(firebaseUser, resolvedCtx) &&
-            !isSigningInRef.current &&
-            !signInInFlightRef.current &&
-            !isAccountDeletionInProgress()
-          ) {
-            console.warn(
-              '[StudyMate Auth] Restored non-anonymous session lacked verified token claim; signing out.'
-            );
-            verificationContextByUidRef.current.delete(firebaseUser.uid);
-            activeUidRef.current = null;
-            setProfileReady(false);
-            setUser(null);
-            setAuthSnapshot(null);
-            setAuthError(
-              'Your Google account email is not verified. Please use a verified Google account or continue in Guest Mode.'
-            );
-            void signOut(auth).catch(() => undefined);
+          try {
+            await firebaseUser.reload?.().catch(() => undefined);
+            const resolvedCtx = await inspectGoogleVerificationContext(firebaseUser, null, true);
+            if (
+              !mounted ||
+              hydrationNonceRef.current !== hydrationNonce ||
+              activeUidRef.current !== firebaseUser.uid
+            ) {
+              return;
+            }
+            setAuthSnapshot(toAuthSnapshot(firebaseUser, resolvedCtx));
+            if (
+              !isVerifiedGoogleAccountUser(firebaseUser, resolvedCtx) &&
+              !isSigningInRef.current &&
+              !signInInFlightRef.current &&
+              !isAccountDeletionInProgress()
+            ) {
+              console.warn(
+                '[StudyMate Auth] Restored non-anonymous session lacked verified token claim; signing out.'
+              );
+              verificationContextByUidRef.current.delete(firebaseUser.uid);
+              activeUidRef.current = null;
+              setProfileReady(false);
+              setUser(null);
+              setAuthSnapshot(null);
+              setAuthError(
+                'Your Google account email is not verified. Please use a verified Google account or continue in Guest Mode.'
+              );
+              void signOut(auth).catch(() => undefined);
+            }
+          } finally {
+            if (
+              mounted &&
+              markAuthReady &&
+              hydrationNonceRef.current === hydrationNonce
+            ) {
+              setAuthReady(true);
+            }
           }
         })();
       }
@@ -678,7 +697,9 @@ export const AuthProvider: React.FC<{
       if (!mounted) return;
 
       if (firebaseUser) {
-        if (isSigningInRef.current && firebaseUser.isAnonymous) {
+        // While signInWithPopup is resolving reload() + getIdTokenResult(true), avoid mid-flight
+        // snapshot flicker or starting background token hydration that races signInWithGoogle.
+        if (isSigningInRef.current) {
           return;
         }
         applySignedInUserState(firebaseUser, redirectResolvedRef.current);
@@ -739,7 +760,7 @@ export const AuthProvider: React.FC<{
         const outcomeVerificationCtx = await inspectGoogleVerificationContext(
           settledOutcomeUser,
           null,
-          false
+          true
         );
         if (!mounted) return;
         setAuthError(null);
@@ -975,6 +996,7 @@ export const AuthProvider: React.FC<{
         return false;
       }
 
+      hydrationNonceRef.current += 1;
       isSigningInRef.current = true;
       setAuthBusy(true);
       setAuthError(null);
@@ -1022,6 +1044,9 @@ export const AuthProvider: React.FC<{
                 .filter((id): id is string => typeof id === 'string' && id.length > 0)
             : [];
 
+          const missingVerifiedTokenClaim =
+            !settledUser.emailVerified && verificationContext.tokenEmailVerified !== true;
+
           console.info('[StudyMate Auth] Google sign-in settled', {
             matchesCurrentUser: Boolean(
               auth.currentUser && auth.currentUser.uid === candidateUser.uid
@@ -1032,12 +1057,13 @@ export const AuthProvider: React.FC<{
             providerIds,
             tokenSignInProvider: verificationContext.signInProvider ?? null,
             tokenEmailVerified: verificationContext.tokenEmailVerified ?? null,
+            hasVerifiedTokenClaim: verificationContext.tokenEmailVerified === true,
             additionalProviderId: verificationContext.additionalProviderId ?? null,
             additionalProfileEmailVerified:
               verificationContext.additionalProfileEmailVerified ?? null,
           });
 
-          if (!isVerifiedGoogleAccountUser(settledUser, verificationContext)) {
+          if (!isVerifiedGoogleAccountUser(settledUser, verificationContext) || missingVerifiedTokenClaim) {
             const invalidMessage =
               settledUser.isAnonymous || !hasGoogleProviderInfo(settledUser)
                 ? 'Google sign-in did not complete with a Google account. Please tap Sign In with Google again.'
@@ -1138,6 +1164,7 @@ export const AuthProvider: React.FC<{
     const activeUid = auth.currentUser?.uid ?? user?.uid ?? null;
     try {
       await signOut(auth);
+      hydrationNonceRef.current += 1;
       activeUidRef.current = null;
       anonInitAttemptedRef.current = false;
       verificationContextByUidRef.current.clear();

@@ -1066,6 +1066,132 @@ await runTest('401 token-refresh auth error throws AuthRequiredError and runWith
   );
 });
 
+await runTest('non-anonymous 403 reloads and refreshes Firebase ID token once before succeeding or surfacing AuthRequiredError; guest 403 skips refresh', async () => {
+  // 1. Stale cached non-anonymous token receives 403 -> reloads user & refreshes token -> succeeds on retry
+  let reloadCalls = 0;
+  let forceRefreshCalls = 0;
+  const seenAuthHeaders: string[] = [];
+  const recovered = await postApiJson<{ title: string }>(
+    '/api/study/explain',
+    { topic: 'Thermodynamics' },
+    FALLBACK,
+    {
+      isOffline: () => false,
+      getCurrentUser: () => ({
+        isAnonymous: false,
+        reload: async () => {
+          reloadCalls += 1;
+        },
+        getIdToken: async (forceRefresh?: boolean) => {
+          if (forceRefresh) {
+            forceRefreshCalls += 1;
+            return 'fresh-verified-token';
+          }
+          return 'stale-unverified-token';
+        },
+      }),
+      fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const authHeader = ((init?.headers ?? {}) as Record<string, string>).Authorization ?? '';
+        seenAuthHeaders.push(authHeader);
+        if (authHeader === 'Bearer stale-unverified-token') {
+          return createMockResponse({
+            status: 403,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: 'Please verify your email address with your Google account to use StudyMate AI.',
+            }),
+          });
+        }
+        return createMockResponse({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ title: 'Laws of Thermodynamics' }),
+        });
+      }) as unknown as typeof fetch,
+    }
+  );
+  assert.deepEqual(recovered, { title: 'Laws of Thermodynamics' });
+  assert.equal(reloadCalls, 1);
+  assert.equal(forceRefreshCalls, 1);
+  assert.deepEqual(seenAuthHeaders, [
+    'Bearer stale-unverified-token',
+    'Bearer fresh-verified-token',
+  ]);
+
+  // 2. Persistently unverified Google account returns AuthRequiredError after single refresh without looping
+  let persistentAttempts = 0;
+  let persistentErr: unknown;
+  try {
+    await postApiJson(
+      '/api/study/explain',
+      { topic: 'Thermodynamics' },
+      FALLBACK,
+      {
+        isOffline: () => false,
+        getCurrentUser: () => ({
+          isAnonymous: false,
+          reload: async () => {},
+          getIdToken: async (forceRefresh?: boolean) =>
+            forceRefresh ? 'still-unverified-token' : 'initial-unverified-token',
+        }),
+        fetchImpl: (async () => {
+          persistentAttempts += 1;
+          return createMockResponse({
+            status: 403,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: 'Please verify your email address with your Google account to use StudyMate AI.',
+            }),
+          });
+        }) as unknown as typeof fetch,
+      }
+    );
+  } catch (err) {
+    persistentErr = err;
+  }
+  assert.ok(persistentErr instanceof AuthRequiredError);
+  assert.equal(
+    persistentErr.message,
+    'Please verify your email address with your Google account to use StudyMate AI.'
+  );
+  assert.equal(persistentAttempts, 2);
+
+  // 3. Anonymous guest 403 (e.g., photo solve restriction) does not reload or retry
+  let guestAttempts = 0;
+  let guestReloads = 0;
+  await assert.rejects(
+    () =>
+      postApiJson(
+        '/api/study/solve',
+        { question: 'Solve' },
+        FALLBACK,
+        {
+          isOffline: () => false,
+          getCurrentUser: () => ({
+            isAnonymous: true,
+            reload: async () => {
+              guestReloads += 1;
+            },
+            getIdToken: async () => 'guest-token',
+          }),
+          fetchImpl: (async () => {
+            guestAttempts += 1;
+            return createMockResponse({
+              status: 403,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                error: 'Image problem solving requires signing in with Google.',
+              }),
+            });
+          }) as unknown as typeof fetch,
+        }
+      ),
+    (err) => err instanceof AuthRequiredError
+  );
+  assert.equal(guestAttempts, 1);
+  assert.equal(guestReloads, 0);
+});
+
 console.log(`\nTotal: ${passed + failed}, Passed: ${passed}, Failed: ${failed}`);
 if (failed > 0) {
   process.exit(1);

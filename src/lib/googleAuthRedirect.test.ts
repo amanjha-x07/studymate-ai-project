@@ -748,8 +748,8 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: 'AuthContext refreshes restored non-anonymous Google tokens and signs out rejected unverified sessions',
-    run: () => {
+    name: 'AuthContext refreshes restored non-anonymous Google tokens, avoids popup/hydration races, and enforces strict token email_verified claims',
+    run: async () => {
       const authContextSrc = fs.readFileSync(
         path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
         'utf8'
@@ -760,8 +760,18 @@ const tests: TestCase[] = [
       );
 
       // Restored Google sessions without confirmed tokenEmailVerified force reload + ID token refresh
+      // and hold authReady until token verification completes
       assert.match(authContextSrc, /cachedContext\?\.tokenEmailVerified !== true/);
+      assert.match(authContextSrc, /if \(markAuthReady && !needsGoogleTokenHydration\)/);
       assert.match(authContextSrc, /inspectGoogleVerificationContext\(firebaseUser,\s*null,\s*true\)/);
+      assert.match(authContextSrc, /inspectGoogleVerificationContext\(\s*settledOutcomeUser,\s*null,\s*true\s*\)/);
+
+      // Strict ID token email_verified boolean check (omitted/non-true claims resolve to false when tokenResult exists)
+      assert.match(authContextSrc, /tokenResult\s*\?\s*tokenResult\.claims\?\.email_verified === true/);
+      assert.match(authContextSrc, /missingVerifiedTokenClaim/);
+
+      // onAuthStateChanged does not race mid-popup while isSigningInRef.current is active
+      assert.match(authContextSrc, /if \(firebaseUser\) \{\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*if \(isSigningInRef\.current\)/);
 
       // Rejected unverified sign-ins sign out and are never re-adopted in finally
       assert.match(authContextSrc, /await signOut\(auth\)\.catch/);
@@ -769,6 +779,45 @@ const tests: TestCase[] = [
 
       // SettingsModal & AuthContext deletion guard remain strictly gated on verified non-anonymous users
       assert.match(settingsModalSrc, /isGoogleUser && user && !user\.isAnonymous && user\.emailVerified/);
+
+      // providerData alone with tokenEmailVerified: false is strictly rejected even if OIDC profile says true
+      let unverifiedInvalidReason = '';
+      const rejected = await completeGoogleSignInWithGuard({
+        resultUser: {
+          uid: 'unverified-google-token-1',
+          isAnonymous: false,
+          emailVerified: false,
+          providerData: [{ providerId: 'google.com' } as User['providerData'][number]],
+        },
+        verificationContext: {
+          signInProvider: 'google.com',
+          tokenEmailVerified: false,
+          additionalProviderId: 'google.com',
+          additionalProfileEmailVerified: true,
+        },
+        prefLang: 'en',
+        prefMode: 'new',
+        isDeletionGuardActive: () => false,
+        isUidBlocked: () => false,
+        syncDeletionState: () => {},
+        ensureProfile: async () => {
+          throw new Error('should not ensure profile for unverified token');
+        },
+        onProfileReady: () => {
+          throw new Error('should not mark profile ready for unverified token');
+        },
+        onBlocked: () => {
+          throw new Error('should not block');
+        },
+        onInvalidAccount: (reason) => {
+          unverifiedInvalidReason = reason;
+        },
+      });
+      assert.equal(rejected, false);
+      assert.equal(
+        unverifiedInvalidReason,
+        'Your Google account email is not verified. Please use a verified Google account or continue in Guest Mode.'
+      );
     },
   },
 ];
